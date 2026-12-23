@@ -58,6 +58,21 @@ go run ./douyin-api/cmd
 
 4. 验证：`GET http://127.0.0.1:8080/douyin/feed/`。
 
+## 前端（Vue 3 + Vite）
+
+前端代码统一放在 `frontend/` 目录：
+
+```bash
+cd frontend
+npm install
+npm run dev      # 开发服务器 http://127.0.0.1:5173
+npm run build    # 生产构建输出到 frontend/dist
+```
+
+开发模式下 Vite 会把 `/douyin` 和 `/media` 代理到 `http://127.0.0.1:8080`，先启动五个后端服务再打开前端即可。
+
+页面功能：登录/注册（含退出登录）、推荐视频流（视频播放、点赞、评论、关注作者）、发布视频（本地上传）、个人主页（作品/喜欢/关注/粉丝/好友）、关注/取关、私信聊天（好友列表 + 消息轮询）。
+
 ## 说明
 
 - 视频上传默认使用本地存储（`STORAGE_MODE=local`，文件保存在 `UPLOAD_DIR`，经 API `/media` 静态访问）；如需七牛云存储，设置 `STORAGE_MODE=qiniu` 及 `QINIU_*` 环境变量。

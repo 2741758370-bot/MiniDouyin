@@ -17,3 +17,5 @@ log/
 # 构建产物
 *.exe
 *.out
+node_modules/
+frontend/dist/
