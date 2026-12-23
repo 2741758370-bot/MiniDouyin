@@ -1,52 +1,126 @@
-# MiniDouyin 后端
+# MiniDouyin
 
-基于 Go + Gin + gRPC + MySQL + Redis 的短视频后端（微服务架构）。
+基于 **Go + Gin + gRPC + MySQL + Redis** 的短视频后端微服务项目，配套 **Vue 3 + Vite** 前端，实现抖音核心功能：注册登录、视频流、视频发布、点赞、评论、关注/粉丝/好友、私信聊天。
 
-## 服务与端口
+## 技术栈
 
-| 服务 | 默认端口 | 启动入口 |
-|---|---|---|
-| douyin-api（HTTP 网关） | 8080 | `go run ./douyin-api/cmd` |
-| base-service（用户/视频） | 8887 | `go run ./base-service/cmd` |
-| favorite（点赞） | 8881 | `go run ./interaction-service/server/favorite` |
-| comment（评论） | 8882 | `go run ./interaction-service/server/comment` |
-| social-service（关注/私信） | 8886 | `go run ./social-service/cmd` |
+- **后端**：Go 1.26、Gin（HTTP 网关）、gRPC + Protobuf（服务间通信）、GORM（MySQL）、go-redis、JWT（HS256）、zap、PBKDF2 密码哈希、字典树敏感词过滤
+- **数据库/缓存**：MySQL 8、Redis 6+（计数 Hash + Lua 原子脚本 + Pipeline 批量读取 + 分布式锁定时回写）
+- **前端**：Vue 3（`<script setup>`）+ Vite，原生 CSS 深色短视频风格，无 UI 组件库依赖
+
+## 架构与服务
+
+```
+浏览器 (Vue 3 / Vite :5173)
+        │ HTTP /douyin/*、/media/*
+        ▼
+  douyin-api (:8080)  ── HTTP 网关：鉴权、参数校验、敏感词、转发 gRPC、/media 静态资源
+        │ gRPC（共享长连接 + keepalive + 10s 超时）
+        ├── base-service (:8887)         用户注册/登录/详情、视频发布/列表/视频流
+        ├── favorite (:8881)             点赞/取消点赞、喜欢列表
+        ├── comment (:8882)              评论发布/删除/列表
+        └── social-service (:8886)       关注/取关、关注/粉丝/好友列表、私信
+        │
+        ├── MySQL（库名 douyin，建表见 init.sql）
+        └── Redis（video:<id> / user:<id> 计数缓存，douyin-api 每 5 秒回写 MySQL）
+```
+
+## 功能清单
+
+### 后端接口（HTTP 网关，统一前缀 `/douyin`）
+
+| 方法 | 路径 | 登录 | 说明 |
+|---|---|---|---|
+| POST | `/user/register/` | 否 | 注册（用户名/密码，JSON 或表单）；成功返回 user_id + token |
+| POST | `/user/login/` | 否 | 登录，返回 user_id + token |
+| POST | `/user/logout/` | 是 | 退出登录，删除 Redis 中 token 使其立即失效 |
+| GET | `/user/?user_id=...` | 是 | 用户详情（含关注/粉丝/获赞/作品/喜欢计数、is_follow） |
+| GET | `/feed/?latest_time=...` | 可选 | 视频流，按时间倒序游标分页（`next_time` 为毫秒时间戳） |
+| POST | `/publish/action/` | 是 | 发布视频（multipart：token、title、data） |
+| GET | `/publish/list/?user_id=...` | 是 | 用户发布列表 |
+| POST | `/favorite/action/` | 是 | 点赞/取消点赞（action_type=1/2） |
+| GET | `/favorite/list/?user_id=...` | 是 | 用户喜欢列表 |
+| POST | `/comment/action/` | 是 | 发布/删除评论（action_type=1/2、video_id、comment_text/comment_id） |
+| GET | `/comment/list/?video_id=...` | 可选 | 评论列表（带 token 时返回评论者 is_follow） |
+| POST | `/relation/action/` | 是 | 关注/取消关注（to_user_id、action_type=1/2） |
+| GET | `/relation/follow/list/?user_id=...` | 是 | 关注列表 |
+| GET | `/relation/follower/list/?user_id=...` | 是 | 粉丝列表 |
+| GET | `/relation/friend/list/?user_id=...` | 是 | 好友列表（互关，含最新消息与方向 msgType） |
+| POST | `/message/action/` | 是 | 发送私信（to_user_id、action_type=1、content） |
+| GET | `/message/chat/` | 是 | 聊天记录（to_user_id、pre_msg_time 毫秒增量） |
+
+统一响应格式：
+
+```json
+{ "status_code": 0, "status_msg": "success", "...": "业务字段" }
+```
+
+业务状态码定义见 `common/errcode`：`0` 成功、`400` 参数/业务状态错误、`401` 未登录/过期、`403` 无权限、`404` 资源不存在、`500` 服务端内部错误。
+
+### 前端页面（`frontend/`）
+
+- 未登录可浏览推荐视频流；
+- 登录/注册弹窗、退出登录（桌面侧栏、窄屏顶部栏、个人主页均可退出）；
+- 推荐 Feed：视频播放、加载更多、点赞/取消赞、评论列表/发评论/删自己的评论、关注/取关作者、进入作者主页；
+- 发布视频：选择本地视频 + 标题上传；
+- 个人主页：资料、作品、喜欢、关注、粉丝、好友；
+- 私信：好友列表、聊天记录、发送消息、3 秒轮询增量消息（`pre_msg_time`）。
 
 ## 目录结构
 
 ```
+douyin-api/              HTTP 网关（Gin）：路由、鉴权中间件、参数校验、gRPC 客户端、敏感词过滤
+base-service/            用户与视频 gRPC 服务
+interaction-service/     点赞（server/favorite）与评论（server/comment）gRPC 服务 + gorm-gen DAO
+social-service/          关注关系与私信 gRPC 服务
 common/
-  config/      统一配置（.env 加载、必填项校验）
-  constant/    跨服务公共常量
-  errcode/     统一业务状态码
-  redisutil/   Redis 计数读取/增减/定时回写（Pipeline + Lua + 分布式锁）
-douyin-api/    HTTP API 网关（Gin）、鉴权中间件、敏感词过滤
-base-service/  用户注册/登录/详情、视频发布/列表/视频流
-interaction-service/  点赞与评论服务
-social-service/       关注关系与私信服务
-init.sql       MySQL 建表与索引
-BUGS.md        问题修复记录与验证
+  config/                统一配置（.env 加载、环境变量、必填项校验）
+  constant/              跨服务公共常量与提示文案
+  errcode/               统一业务状态码
+  redisutil/             Redis 计数读写、Lua 原子脚本、定时回写与分布式锁
+frontend/                Vue 3 + Vite 前端
+  src/api.js             后端接口封装
+  src/components/        AuthModal / FeedView / VideoCard / CommentPanel / PublishModal / ProfileView / ChatView / Avatar
+  src/App.vue            布局、登录态、页面切换
+init.sql                 MySQL 建表与索引
+.env.example             配置模板
+BUGS.md                  问题修复记录与验证
 ```
 
 ## 本地启动
 
-1. 初始化数据库：
+环境要求：Go 1.26+、Node.js 18+、MySQL 8、Redis。
+
+### 1. 初始化数据库
 
 ```bash
-mysql -uroot -p123456 --default-character-set=utf8mb4 < init.sql
+mysql -uroot -p --default-character-set=utf8mb4 < init.sql
 ```
 
-2. 准备配置：复制 `.env.example` 为根目录 `.env` 并填写（`.env` 不提交到 git）：
+### 2. 配置 `.env`
+
+复制 `.env.example` 为项目根目录 `.env`（已被 `.gitignore` 忽略，不要提交），必填项：
 
 ```dotenv
-MYSQL_DSN=root:123456@tcp(127.0.0.1:3306)/douyin?charset=utf8mb4&parseTime=True&loc=Local
+MYSQL_DSN=root:你的密码@tcp(127.0.0.1:3306)/douyin?charset=utf8mb4&parseTime=True&loc=Local
 JWT_SECRET=换成一个随机长密钥
-WORD_FILTER_FILE=pub_sms_banned_words.txt
 ```
 
-`MYSQL_DSN` 和 `JWT_SECRET` 为必填项，缺失时启动直接报错退出。其余配置见 `.env.example`。
+其它常用配置（均有默认值，见 `.env.example`）：
 
-3. 启动五个服务（项目根目录执行）：
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | `127.0.0.1:6379` / 空 / `0` | Redis 连接 |
+| `WORD_FILTER_FILE` | `pub_sms_banned_words.txt` | 敏感词词库路径 |
+| `STORAGE_MODE` | `local` | 视频存储：`local` 本地存储、`qiniu` 七牛云 |
+| `UPLOAD_DIR` | `uploads` | 本地上传目录 |
+| `MEDIA_BASE_URL` | `http://127.0.0.1:8080/media` | 本地媒体访问前缀 |
+| `QINIU_ACCESS_KEY` / `QINIU_SECRET_KEY` / `QINIU_BUCKET` / `QINIU_DOMAIN` / `QINIU_USE_HTTPS` / `QINIU_ZONE` | 空 / ... / `false` / `huabei` | 仅 `STORAGE_MODE=qiniu` 时需要 |
+| `API_PORT` / `PPROF_ADDR` | `8080` / `127.0.0.1:6060` | API 端口 / pprof（设为 `off` 关闭） |
+| `BASE_SERVICE_ADDR` / `SOCIAL_SERVICE_ADDR` / `FAVORITE_SERVICE_ADDR` / `COMMENT_SERVICE_ADDR` | `127.0.0.1:8887` 等 | 下游 gRPC 地址（同时作为服务监听地址） |
+| `LOG_DIR` | `./log` | interaction-service 日志目录 |
+
+### 3. 启动后端（项目根目录，各开一个终端）
 
 ```bash
 go run ./base-service/cmd
@@ -56,25 +130,33 @@ go run ./social-service/cmd
 go run ./douyin-api/cmd
 ```
 
-4. 验证：`GET http://127.0.0.1:8080/douyin/feed/`。
-
-## 前端（Vue 3 + Vite）
-
-前端代码统一放在 `frontend/` 目录：
+### 4. 启动前端
 
 ```bash
 cd frontend
 npm install
-npm run dev      # 开发服务器 http://127.0.0.1:5173
-npm run build    # 生产构建输出到 frontend/dist
+npm run dev        # http://127.0.0.1:5173
 ```
 
-开发模式下 Vite 会把 `/douyin` 和 `/media` 代理到 `http://127.0.0.1:8080`，先启动五个后端服务再打开前端即可。
+Vite 开发服务器已配置代理：`/douyin` 和 `/media` → `http://127.0.0.1:8080`，先启动后端再打开前端即可。生产构建：
 
-页面功能：登录/注册（含退出登录）、推荐视频流（视频播放、点赞、评论、关注作者）、发布视频（本地上传）、个人主页（作品/喜欢/关注/粉丝/好友）、关注/取关、私信聊天（好友列表 + 消息轮询）。
+```bash
+npm run build      # 输出 frontend/dist
+```
 
-## 说明
+## 关键设计说明
 
-- 视频上传默认使用本地存储（`STORAGE_MODE=local`，文件保存在 `UPLOAD_DIR`，经 API `/media` 静态访问）；如需七牛云存储，设置 `STORAGE_MODE=qiniu` 及 `QINIU_*` 环境变量。
-- 登录/注册返回 JWT token，同时写入 Redis（登录 24h / 注册 30 天）；请求通过 `?token=...` 携带；退出登录调用 `POST /douyin/user/logout/`。
-- 时间字段统一为 Unix 毫秒级 BIGINT（`init.sql` 顶部有约定说明）。
+- **鉴权**：登录/注册签发 HS256 JWT 并写入 Redis（登录 TTL 24h、注册 30 天）；请求通过 `?token=...` 携带；API 中间件统一校验 JWT 签名/过期时间/`sub` 与 Redis uid 一致；退出登录删除 Redis token 立即失效。
+- **Redis 计数**：点赞数、评论数、获赞数、喜欢数、关注/粉丝数先写 Redis Hash；生产者用 Lua 脚本原子完成“置脏标记 + HIncrBy”；`douyin-api` 每 5 秒抢分布式锁后用 SCAN 扫描脏 key，写 MySQL 成功后按快照条件复位脏标记（Lua），避免新操作被旧回写清标记丢更新；读取支持 Pipeline 批量查询和 MySQL 兜底。
+- **视频上传**：默认 `STORAGE_MODE=local`，视频保存到 `uploads/videos/`，通过 API `/media` 静态访问，无需七牛云；安装 ffmpeg 时自动截取封面，未安装时允许空封面。设置 `STORAGE_MODE=qiniu` 并提供七牛配置可切换对象存储。
+- **时间字段**：业务时间统一为 Unix **毫秒**时间戳 BIGINT（`videos.created_time`、`message.create_time`、`favorites.create_time`、`comments.create_date`）；`comments.deleted_at` 为 GORM 软删除 DATETIME。
+- **错误处理**：API 层 HTTP 状态码区分 400/401/403/404/500，下游业务错误统一 HTTP 200 + body `status_code`；RPC 传输错误统一 HTTP 500 并返回；敏感词在 API 中间件与服务层双重校验。
+- **数据库索引**：`user(name)` 唯一索引；`attention(user_id,to_user_id)` 唯一索引；`videos(created_time,video_id)` 支持视频流游标分页；`favorites(user_id,create_time,video_id)` 支持喜欢列表；`comments(video_id,deleted_at,create_date)` 支持评论列表；`message(user_id,to_user_id,create_time)` 支持聊天查询。
+- **日志脱敏**：API 访问日志中 `token`、`password`、`comment_text`、`content` 查询参数统一替换为 `REDACTED`，避免 JWT 泄漏到日志。
+
+## 后续可扩展
+
+- 列表分页上限与评论排序（当前 FavoriteList/VideoList/CommentList/MessageChat 首次全量返回）；
+- Redis Stream / outbox 异步事件替代 5 秒定时回写；
+- 单元/集成测试包、Docker Compose 一键部署与 Nginx 托管前端；
+- 私有化部署时使用 Docker Compose（mysql/redis/5 个服务/nginx），通过环境变量注入配置，`uploads/` 挂载 volume。
