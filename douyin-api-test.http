@@ -1,0 +1,338 @@
+### 抖音基础版 接口测试模板（GoLand / DataGrip 的 HTTP Client 可直接运行）
+### 用法：点击每个请求上方的 ▶ 运行；带 > {% ... %} 的脚本会自动提取响应字段存成变量。
+### 注意：需要先启动 base-service(8887) 和 douyin-api(8080)。
+
+@host = http://127.0.0.1:8080
+
+### 1. 注册成功（新用户 bob_demo；如果已存在会返回“用户名已经存在”，可改成新名字）
+POST {{host}}/douyin/user/register/?username=HS&password=123
+
+> {%
+    client.global.set("username", "HS");
+    client.global.set("password", "123");
+    client.global.set("user_id", response.body.user_id);
+    client.global.set("token", response.body.token);
+%}
+
+### 2. 重复注册（预期：status_code=500，用户名已经存在）
+POST {{host}}/douyin/user/register/?username={{username}}&password={{password}}
+
+### 3. 注册-用户名含敏感词（预期：status_code="500"，内容含有敏感信息！）
+POST {{host}}/douyin/user/register/?username=mimi_test&password=DemoPass123
+
+### 4. 登录成功（会重新生成一个新 token 并存入变量）
+POST {{host}}/douyin/user/login/?username={{username}}&password={{password}}
+
+> {%
+    client.global.set("token", response.body.token);
+    client.global.set("user_id", response.body.user_id);
+%}
+
+### 5. 登录-密码错误（预期：status_code=500，请检查用户名或者密码）
+POST {{host}}/douyin/user/login/?username={{username}}&password=wrongpass
+
+### 6. 登录-用户不存在（预期：status_code=500，用户尚未注册）
+POST {{host}}/douyin/user/login/?username=no_such_user_xyz&password=whatever
+
+### 7. 用户详情-正常（用上面保存的 user_id 和 token）
+GET {{host}}/douyin/user/?user_id={{user_id}}&token={{token}}
+
+### 8. 用户详情-空 token（观察实际返回：status_code=500，但 status_msg 被 API 层写死成 success）
+GET {{host}}/douyin/user/?user_id={{user_id}}&token=
+
+### 9. 用户详情-随便乱填 token（观察 bug：只要非空就能查到，鉴权不严）
+GET {{host}}/douyin/user/?user_id={{user_id}}&token=abc123
+
+### 10. 用户详情-不存在的 user_id（预期：status_code=403，您尚未注册）
+GET {{host}}/douyin/user/?user_id=999999&token={{token}}
+
+### 11. 用户详情-user_id 非数字（观察：MySQL 把 'abc' 当 0，查不到 → 403）
+GET {{host}}/douyin/user/?user_id=abc&token={{token}}
+
+### 12. 注册-空参数（观察 bug：username/password 为空也能注册成功！会真的插入一条空用户，测试后记得删）
+# POST {{host}}/douyin/user/register/?username=&password=
+
+# =====================================================================
+# Day 3：视频流 feed + 发布列表 publish/list 实验
+# 前置测试数据（已插入本地 MySQL/Redis）：videos 表有 6 条视频 id 1~6，
+#   发布时间从新到旧：1797581000(v1,作者1)、1797580900(v2,作者4)、1797580800(v3,作者1)、
+#   1797580700(v4,作者4)、1797580600(v5,作者1)、1797580500(v6,作者4)
+#   favorites：alice(1) 赞过 v1、v2；attention：alice(1) 关注了用户 4
+#   Redis：video:1 favorite=3 comment=1；video:2 favorite=1；video:4 favorite=2；
+#          user:1 favoriteCount=2；user:4 totalFavorited=6
+# =====================================================================
+
+### 13. 登录 alice_demo（视频流实验用；token 存到 feed_token，避免覆盖上面的变量）
+POST {{host}}/douyin/user/login/?username=alice_demo&password=DemoPass123
+
+> {%
+    client.global.set("feed_token", response.body.token);
+%}
+
+### 14. 视频流-第 1 页（latest_time=0）
+# 预期（pageSize=3）：返回 3 条 ids [1,2,3]，next_time=1797580800（视频3的发布时间）
+#   v1、v2 的 is_favorite=true（alice 赞过）；v2 的 author.is_follow=true（alice 关注了作者4）
+#   favorite_count: v1=3, v2=1, v3 无(0)
+# 预期（把 pageSize 改成 5 重启 base-service 后）：返回 5 条 [1,2,3,4,5]，next_time=1797580600
+GET {{host}}/douyin/feed/?latest_time=0&token={{feed_token}}
+
+> {%
+    client.global.set("next_time", response.body.next_time);
+%}
+
+### 15. 视频流-第 2 页（把上一页返回的 next_time 当作 latest_time）
+# 预期（pageSize=3）：返回 3 条 ids [4,5,6]，next_time=1797580500
+#   v4、v6 的 author.is_follow=true（作者是4），v5 作者是 alice 自己 → 无关注
+# 预期（pageSize=5 时）：只返回 1 条 [6]，next_time=1797580500
+GET {{host}}/douyin/feed/?latest_time={{next_time}}&token={{feed_token}}
+
+> {%
+    client.global.set("next_time2", response.body.next_time);
+%}
+
+### 16. 视频流-第 3 页（翻到底，预期 video_list=null，next_time=0）
+GET {{host}}/douyin/feed/?latest_time={{next_time2}}&token={{feed_token}}
+
+### 17. 视频流-不传 latest_time（预期与 latest_time=0 相同：ids [1,2,3]，next_time=1797580800）
+GET {{host}}/douyin/feed/?token={{feed_token}}
+
+### 18. 视频流-latest_time 传非法值 abc（预期 Atoi 失败静默当 0，同第 1 页）
+GET {{host}}/douyin/feed/?latest_time=abc&token={{feed_token}}
+
+### 19. 视频流-不带 token（未登录：is_favorite 全为 false，is_follow 全为 false；其余字段正常）
+GET {{host}}/douyin/feed/?latest_time=0
+
+### 20. 发布列表-查看 alice(user_id=1) 的作品
+# 预期返回 3 条 ids [1,3,5]
+#   观察 bug：play_url 返回的是 cover 的 URL（cover1.jpg 等）而不是 video1.mp4；
+#             is_favorite 缺失（即使 alice 赞过 v1）；comment_count 缺失(=0)
+GET {{host}}/douyin/publish/list/?token={{feed_token}}&user_id=1
+
+### 21. 发布列表-查看用户 4 的作品（预期 3 条 ids [2,4,6]）
+GET {{host}}/douyin/publish/list/?token={{feed_token}}&user_id=4
+
+# =====================================================================
+# Day 4：点赞 + 评论 实验
+# 前置：启动 base-service(8887)、favorite(8881)、comment(8882)、douyin-api(8080)
+# 初始数据：favorites 有 (1,1)、(1,2)、(3,2)；alice(1) 已赞 v1、v2
+# 注意：#13 必须先执行（给 feed_token 赋值）；测试顺序执行即可
+# 验证数据变化可在执行后等 5 秒看 MySQL，或直接看 Redis：
+#   favorites 表；comments 表；video:<id> Hash(favorite/comment/liked/commented)
+#   user:<uid> Hash(totalFavorited/favoriteCount/.../statusChanged)
+# =====================================================================
+
+### 登录 alice_demo（视频流实验用；token 存到 feed_token，避免覆盖上面的变量）
+POST {{host}}/douyin/user/login/?username=alice_demo&password=DemoPass123
+
+> {%
+    client.global.set("feed_token", response.body.token);
+%}
+### 22. 喜欢列表-初始（alice/user_id=1）
+# 预期：status_code 0，status_msg "ok"，video_list 2 条：ids [1,2]（每条 IsFavorite=true）
+# 注意：FavoriteList 内部并发 append 有数据竞争，实测可能返回 [1, null, 4] 或顺序不定
+GET {{host}}/douyin/favorite/list/?token={{feed_token}}&user_id=1
+
+### 23. 点赞-视频 4（alice 点赞 user4 的视频）
+# 预期：{"status_code":0,"status_msg":"ok"}
+# 变化：favorites 表多一行 (user_id=1, video_id=4)；Redis video:4 favorite 2→3、liked=true；
+#       user:1 favoriteCount 2→3、statusChanged=true；user:4 totalFavorited 6→7、statusChanged=true
+POST {{host}}/douyin/favorite/action/?token={{feed_token}}&video_id=6&action_type=1
+
+### 24. 重复点赞-视频 4（再传一次 action_type=1）
+# 预期：{"status_code":505,"status_msg":"网络异常~请稍后"}，计数不变
+POST {{host}}/douyin/favorite/action/?token={{feed_token}}&video_id=6&action_type=1
+
+### 25. 喜欢列表-点赞后
+# 预期：video_list 3 条，含 ids 1、2、4
+# 观察 bug：实测响应里可能出现 null 元素（例如 [1, null, 4]）—— getVids 并发 append 丢 id
+GET {{host}}/douyin/favorite/list/?token={{feed_token}}&user_id=1
+
+### 26. 取消点赞-视频 4（action_type=2）
+# 预期：{"status_code":0,"status_msg":"ok"}；favorites 删除 (1,4)，Redis 计数回到初始
+POST {{host}}/douyin/favorite/action/?token={{feed_token}}&video_id=6&action_type=2
+
+### 27. 重复取消点赞-视频 4（再传一次 action_type=2）
+# 预期：{"status_code":505,"status_msg":"网络异常~请稍后"}
+POST {{host}}/douyin/favorite/action/?token={{feed_token}}&video_id=4&action_type=2
+
+### 28. 点赞-不存在的视频（video_id=99999）
+# 预期：{"status_code":503,"status_msg":"网络异常~请稍后"}（视频存在性校验失败）
+POST {{host}}/douyin/favorite/action/?token={{feed_token}}&video_id=99999&action_type=1
+
+### 29. 点赞-非法 action_type=3
+# 预期：{"status_code":509,"status_msg":"网络异常~请稍后"}（ParamErr）
+POST {{host}}/douyin/favorite/action/?token={{feed_token}}&video_id=4&action_type=3
+
+### 30. 发评论-alice 评论视频 1
+# 预期：{"status_code":0,"status_msg":"ok","comment":{...}}
+# 观察 bug：响应里 comment 没有 id 字段（CommentId 未回填自增 id=0，omitempty 被省略）；
+#           实际入库 comment_id=1（要查库或看 #31 列表里的 id 才知道）
+POST {{host}}/douyin/comment/action/?token={{feed_token}}&video_id=1&action_type=1&comment_text=11
+
+### 31. 评论列表-视频 1
+# 预期：status_code 0，status_msg "ok"，comment_list 含 1 条 {id:1, user:{id:1,name:"alice_demo",...},
+#       content:"hello_from_alice", create_date:"MM-DD"}（GORM 自动过滤软删除）
+GET {{host}}/douyin/comment/list/?video_id=1&token={{feed_token}}
+
+### 32. 登录 HS（给“删除别人评论”用例准备另一个用户的 token）
+POST {{host}}/douyin/user/login/?username=HS&password=123
+
+> {%
+    client.global.set("hs_token", response.body.token);
+%}
+
+### 33. 删除评论-非本人（HS 的 token 删 alice 的评论 id=1）
+# 预期：{"comment":null,"status_code":512,"status_msg":"网络异常~请稍后"}（权限校验失败，评论还在）
+POST {{host}}/douyin/comment/action/?token={{hs_token}}&video_id=1&action_type=2&comment_id=1
+
+### 34. 删除评论-本人（alice 的 token 删自己的评论 id=1）
+# 预期：{"comment":null,"status_code":0,"status_msg":"ok"}
+# 观察数据库：comments 表该行 deleted_at 被填上时间（软删除，不是物理 DELETE）
+POST {{host}}/douyin/comment/action/?token={{feed_token}}&video_id=1&action_type=2&comment_id=2
+
+### 35. 评论列表-删除后
+# 预期：{"comment_list":null,"status_code":0,"status_msg":"ok"}（软删除的评论被过滤掉）
+GET {{host}}/douyin/comment/list/?video_id=1&token={{feed_token}}
+
+### 36. 发评论-敏感词内容（CommentMiddleware 拦截）
+# 预期：{"status_code":"500","status_msg":"内容含有敏感信息！"}（mimi 在敏感词里）
+POST {{host}}/douyin/comment/action/?token={{feed_token}}&video_id=1&action_type=1&comment_text=mimi
+
+### 37. 发评论-未登录（不带 token）
+# 预期：HTTP 401 {"error":"Missing token"}（CommentMiddleware 检查 token 为空）
+POST {{host}}/douyin/comment/action/?video_id=1&action_type=1&comment_text=hi
+
+# =====================================================================
+# Day 5：社交服务 social-service（关注关系 + 私信）实验
+# 前置：启动 base-service(8887)、douyin-api(8080)、social-service(8886)
+# 初始数据：
+#   users：alice_demo(id=1)、test_1797581376(id=4)、HS(id=5)
+#   attention：(1,4) 和 (4,1) → alice 与 user4 是互关好友；HS 与 alice 无关系
+#   message 表为空
+# 变量依赖：先执行 #13（登录 alice → feed_token）和 #32（登录 HS → hs_token）
+# 验证变化：attention / message 表；Redis user:<id> Hash(followCount/followerCount/...)
+#   MySQL user 表计数 5 秒后由 douyin-api 定时任务回写
+# 重跑前重置（可选）：
+#   USE douyin; TRUNCATE TABLE message;
+#   DELETE FROM attention WHERE user_id=5 OR to_user_id=5;
+# =====================================================================
+
+
+### 登录 alice_demo（视频流实验用；token 存到 feed_token，避免覆盖上面的变量）
+POST {{host}}/douyin/user/login/?username=alice_demo&password=DemoPass123
+
+> {%
+    client.global.set("feed_token", response.body.token);
+%}
+
+
+### 38. 关注列表-alice(user_id=1)
+# 预期：user_list 1 条：{id:4, name:"test_1797581376", is_follow:true, ...}
+# 注意：is_follow 是写死的 true（TODO），没有真正查 attention
+GET {{host}}/douyin/relation/follow/list/?token={{feed_token}}&user_id=1
+
+### 39. 粉丝列表-alice(user_id=1)
+# 预期：user_list 1 条：{id:4, ...}；is_follow:true（alice 关注了 4 → FollowerList 真查了 attention）
+GET {{host}}/douyin/relation/follower/list/?token={{feed_token}}&user_id=1
+
+### 40. 好友列表-alice(user_id=1)
+# 预期：user_list 1 条：{id:4, ...}（(1,4)+(4,1) 互关）；FriendUser，is_follow 写死 true
+#       还没有聊天消息 → message/msgType 缺失（空）
+GET {{host}}/douyin/relation/friend/list/?token={{feed_token}}&user_id=1
+
+
+### 32. 登录 HS（给“删除别人评论”用例准备另一个用户的 token）
+POST {{host}}/douyin/user/login/?username=HS&password=123
+
+> {%
+    client.global.set("hs_token", response.body.token);
+%}
+### 41. HS 关注 alice（action_type=1）
+# 预期：{"status_code":0,"status_msg":"success"}
+# 变化：attention 插入 (user_id=5, to_user_id=1)
+#       Redis user:5 followCount 0→1、user:1 followerCount 1→2、statusChanged=true
+POST {{host}}/douyin/relation/action/?token={{hs_token}}&to_user_id=1&action_type=1
+
+### 42. HS 查自己的关注列表（user_id=5）
+# 预期：user_list 1 条：{id:1, name:"alice_demo", follower_count:2, is_follow:true, ...}
+GET {{host}}/douyin/relation/follow/list/?token={{hs_token}}&user_id=5
+
+### 43. alice 查粉丝列表（user_id=1）
+# 预期：user_list 2 条：id=4（is_follow:true）、id=5 HS（is_follow 为 false 被省略）
+#       验证 FollowerList 的 IsFollow 是实际查出来的：alice 还没回关 HS → false
+GET {{host}}/douyin/relation/follower/list/?token={{feed_token}}&user_id=1
+
+### 44. HS 查好友列表（此时 alice 还没回关）
+# 预期：user_list:null（单向关注不是好友）
+GET {{host}}/douyin/relation/friend/list/?token={{hs_token}}&user_id=5
+
+### 45. alice 回关 HS（action_type=1）
+# 预期：{"status_code":0,"status_msg":"success"}；attention 新增 (1,5) → 与 (5,1) 构成互关
+POST {{host}}/douyin/relation/action/?token={{feed_token}}&to_user_id=5&action_type=1
+
+### 46. HS 查好友列表（互关后）
+# 预期：user_list 1 条：{id:1, name:"alice_demo", is_follow:true, ...}；此时尚无消息 → message/msgType 缺失
+GET {{host}}/douyin/relation/friend/list/?token={{hs_token}}&user_id=5
+
+### 47. HS 给 alice 发私信
+# 预期：{"status_code":0,"status_msg":"success"}
+# 变化：message 表新增 1 行 msg_id=1, content=hello_alice_from_HS, to_user_id=1, user_id=5, action_type=1
+POST {{host}}/douyin/message/action/?token={{hs_token}}&to_user_id=1&action_type=1&content=hello_alice_from_HS
+
+### 48. alice 回复 HS
+# 预期：{"status_code":0,"status_msg":"success"}；message 表新增 msg_id=2（user_id=1, to_user_id=5, content=hi_HS_from_alice）
+POST {{host}}/douyin/message/action/?token={{feed_token}}&to_user_id=5&action_type=1&content=hi_HS_from_alice
+
+### 49. 聊天记录-首次查询（HS，to_user_id=1，pre_msg_time=0）
+# 预期：status_code 0 success，message_list 2 条（双向都查）：
+#   {id:1, from_user_id:5, to_user_id:1, content:"hello_alice_from_HS", create_time:"毫秒时间戳字符串"}
+#   {id:2, from_user_id:1, to_user_id:5, content:"hi_HS_from_alice", create_time:"..."}
+# 观察 bug：首次查询没有 ORDER BY，实际返回顺序不保证（实测可能 id2 在前）
+GET {{host}}/douyin/message/chat/?token={{hs_token}}&to_user_id=1&pre_msg_time=0
+
+### 50. 聊天记录-增量查询（HS，pre_msg_time=1）
+# 预期：只返回 1 条：id=2（alice→HS，content=hi_HS_from_alice）
+# 观察 bug：增量查询只查 user_id=ToUserId AND to_user_id=Intuid（对方→我），漏掉我发给对方的 id=1
+GET {{host}}/douyin/message/chat/?token={{hs_token}}&to_user_id=1&pre_msg_time=1
+
+### 51. 好友列表-HS（有聊天后）
+# 预期：user_list 里 alice 带出了 message:"hello_alice_from_HS"、msgType:1
+# 观察 bug：最新消息只查 user_id=Intuid AND to_user_id=好友 方向（取到 HS 发的那条，忽略 alice 后来的回复 id=2），
+#           且 msgType 填的是 message.ActionType（恒 1），不是 proto 注释规定的最新消息方向（0=我收到的/1=我发出的）
+GET {{host}}/douyin/relation/friend/list/?token={{hs_token}}&user_id=5
+
+### 52. 发私信-敏感词内容（content=mimi）
+# 预期：{"status_code":"500","status_msg":"内容含有敏感信息！"}（MessageActionMiddleware 拦截，不入库）
+POST {{host}}/douyin/message/action/?token={{hs_token}}&to_user_id=1&action_type=1&content=mimi
+
+### 53. 发私信-未登录/不带 token
+# 预期：{"status_code":403,"status_msg":"请先登录"}（中间件不校验 token；handler 用 Redis 查 Intuid 得 0）
+POST {{host}}/douyin/message/action/?to_user_id=1&action_type=1&content=hi
+
+### 54. 关注-关注自己
+# 预期：{"status_code":500,"status_msg":"不能对自己操作"}
+POST {{host}}/douyin/relation/action/?token={{hs_token}}&to_user_id=5&action_type=1
+
+### 55. 关注-不带 token
+# 预期：{"status_code":500,"status_msg":"请先登录"}（social handler 的 Intuid==0 校验）
+POST {{host}}/douyin/relation/action/?to_user_id=1&action_type=1
+
+### 56. HS 取消关注 alice（action_type=2）
+# 预期：{"status_code":0,"status_msg":"success"}
+# 变化：attention 删除 (5,1)；Redis user:5 followCount -1、user:1 followerCount -1；好友列表 HS 不再有 alice
+POST {{host}}/douyin/relation/action/?token={{hs_token}}&to_user_id=1&action_type=2
+
+### 57. HS 重复取消关注 alice（已经没关注）
+# 预期：{"status_code":500,"status_msg":"faili to delete data"}
+POST {{host}}/douyin/relation/action/?token={{hs_token}}&to_user_id=1&action_type=2
+
+### 58. alice 取消关注 HS（恢复初始关系）
+# 预期：{"status_code":0,"status_msg":"success"}；attention 恢复为只有 (1,4)、(4,1)
+POST {{host}}/douyin/relation/action/?token={{feed_token}}&to_user_id=5&action_type=2
+
+### 59. 好友列表-HS（取消后）
+# 预期：{"status_code":0,"status_msg":"success","user_list":null}
+GET {{host}}/douyin/relation/friend/list/?token={{hs_token}}&user_id=5
+
+
+
