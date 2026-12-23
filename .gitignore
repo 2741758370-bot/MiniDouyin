@@ -10,7 +10,8 @@ log/
 *.tmp
 
 # 编辑器 / 系统文件
-.idea/
+.idea/*
+!.idea/vcs.xml
 .vscode/
 .DS_Store
 
