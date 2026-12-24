@@ -6,6 +6,7 @@ import (
 	"context"
 	"demotest/common/config"
 	"demotest/common/constant"
+	"demotest/common/mq"
 	"demotest/interaction-service/dao"
 	"demotest/interaction-service/global"
 	"demotest/interaction-service/handler"
@@ -46,6 +47,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 本地消息表失败重试兜底（只重发 favorite.* 事件）
+	mq.StartRetryLoop(ctx, global.DB, []string{mq.EventFavoriteLike, mq.EventFavoriteUnlike})
+
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- server.Serve(listen)
@@ -73,6 +77,7 @@ func main() {
 			_ = sqlDB.Close()
 		}
 		_ = global.RS.Close()
+		mq.Close()
 		global.SyncLoggers()
 		log.Println("favorite 服务已退出")
 	}

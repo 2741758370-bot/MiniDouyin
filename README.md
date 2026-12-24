@@ -4,8 +4,8 @@
 
 ## 技术栈
 
-- **后端**：Go 1.26、Gin（HTTP 网关）、gRPC + Protobuf（服务间通信）、GORM（MySQL）、go-redis、JWT（HS256）、zap、PBKDF2 密码哈希、字典树敏感词过滤
-- **数据库/缓存**：MySQL 8、Redis 6+（计数 Hash + Lua 原子脚本 + Pipeline 批量读取 + 分布式锁定时回写）
+- **后端**：Go 1.26、Gin（HTTP 网关）、gRPC + Protobuf（服务间通信）、GORM（MySQL）、go-redis、RabbitMQ（事件驱动计数）、JWT（HS256）、zap、PBKDF2 密码哈希、字典树敏感词过滤
+- **数据库/缓存/消息**：MySQL 8、Redis 6+（计数 Hash + Lua 原子脚本 + Pipeline 批量读取 + 分布式锁定时回写）、RabbitMQ 3.13+/4.x（持久化队列 + Publisher Confirm + 手动 ACK + 死信队列 + 本地消息表兜底）
 - **前端**：Vue 3（`<script setup>`）+ Vite，原生 CSS 深色短视频风格，无 UI 组件库依赖
 
 ## 架构与服务
@@ -17,12 +17,14 @@
   douyin-api (:8080)  ── HTTP 网关：鉴权、参数校验、敏感词、转发 gRPC、/media 静态资源
         │ gRPC（共享长连接 + keepalive + 10s 超时）
         ├── base-service (:8887)         用户注册/登录/详情、视频发布/列表/视频流
-        ├── favorite (:8881)             点赞/取消点赞、喜欢列表
-        ├── comment (:8882)              评论发布/删除/列表
-        └── social-service (:8886)       关注/取关、关注/粉丝/好友列表、私信
+        │                                + RabbitMQ 消费者（重算并更新 Redis 计数）
+        ├── favorite (:8881)             点赞/取消点赞、喜欢列表（生产者）
+        ├── comment (:8882)              评论发布/删除/列表（生产者）
+        └── social-service (:8886)       关注/取关、关注/粉丝/好友列表、私信（生产者）
         │
-        ├── MySQL（库名 douyin，建表见 init.sql）
-        └── Redis（video:<id> / user:<id> 计数缓存，douyin-api 每 5 秒回写 MySQL）
+        ├── MySQL（库名 douyin，建表见 init.sql；local_messages 本地消息表）
+        ├── Redis（video:<id> / user:<id> 计数缓存，douyin-api 每 5 秒回写 MySQL）
+        └── RabbitMQ（交换机 douyin.events → 队列 douyin.count.events → base-service 消费）
 ```
 
 ## 功能清单
@@ -77,6 +79,7 @@ common/
   config/                统一配置（.env 加载、环境变量、必填项校验）
   constant/              跨服务公共常量与提示文案
   errcode/               统一业务状态码
+  mq/                    RabbitMQ 拓扑/发布/消费封装 + 本地消息表兜底重试
   redisutil/             Redis 计数读写、Lua 原子脚本、定时回写与分布式锁
 frontend/                Vue 3 + Vite 前端
   src/api.js             后端接口封装
@@ -89,7 +92,7 @@ BUGS.md                  问题修复记录与验证
 
 ## 本地启动
 
-环境要求：Go 1.26+、Node.js 18+、MySQL 8、Redis。
+环境要求：Go 1.26+、Node.js 18+、MySQL 8、Redis、RabbitMQ（3.13+ / 4.x，本地可用 Docker 或 Windows 安装包，默认 AMQP 端口 5672）。
 
 ### 1. 初始化数据库
 
@@ -111,16 +114,38 @@ JWT_SECRET=换成一个随机长密钥
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | `127.0.0.1:6379` / 空 / `0` | Redis 连接 |
+| `RABBITMQ_URL` | `amqp://guest:guest@127.0.0.1:5672/` | RabbitMQ 连接串 |
 | `WORD_FILTER_FILE` | `pub_sms_banned_words.txt` | 敏感词词库路径 |
 | `STORAGE_MODE` | `local` | 视频存储：`local` 本地存储、`qiniu` 七牛云 |
 | `UPLOAD_DIR` | `uploads` | 本地上传目录 |
 | `MEDIA_BASE_URL` | `http://127.0.0.1:8080/media` | 本地媒体访问前缀 |
+| `VIDEO_WORKERS` | `4` | 视频封面异步处理 worker pool 大小 |
+| `FFMPEG_PATH` | `ffmpeg` | ffmpeg 可执行文件路径（可填绝对路径） |
 | `QINIU_ACCESS_KEY` / `QINIU_SECRET_KEY` / `QINIU_BUCKET` / `QINIU_DOMAIN` / `QINIU_USE_HTTPS` / `QINIU_ZONE` | 空 / ... / `false` / `huabei` | 仅 `STORAGE_MODE=qiniu` 时需要 |
 | `API_PORT` / `PPROF_ADDR` | `8080` / `127.0.0.1:6060` | API 端口 / pprof（设为 `off` 关闭） |
 | `BASE_SERVICE_ADDR` / `SOCIAL_SERVICE_ADDR` / `FAVORITE_SERVICE_ADDR` / `COMMENT_SERVICE_ADDR` | `127.0.0.1:8887` 等 | 下游 gRPC 地址（同时作为服务监听地址） |
 | `LOG_DIR` | `./log` | interaction-service 日志目录 |
 
-### 3. 启动后端（项目根目录，各开一个终端）
+### 3. 启动 RabbitMQ
+
+本地 Docker：
+
+```bash
+docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management
+```
+
+Windows 无 Docker 时安装 Erlang/OTP + RabbitMQ Server，确保 AMQP `5672` 端口可访问；管理页面 `http://127.0.0.1:15672`（默认 `guest/guest`，仅本机）。
+RabbitMQ 未启动时业务写操作仍会提交 MySQL，事件会记录到 `local_messages` 等待重试协程补发。
+
+Windows 本地便捷脚本（当前机器 RabbitMQ 安装在 `F:\tools`）：
+
+- `scripts\start-rabbitmq.bat`：启动 RabbitMQ 并等待 5672 就绪
+- `scripts\stop-rabbitmq.bat`：停止 RabbitMQ
+- `scripts\start-all.bat`：一键启动 RabbitMQ + 5 个后端服务 + 前端（各自新开窗口，关闭窗口/Ctrl+C 停止）
+
+浏览器访问地址、RabbitMQ 控制台账号、队列说明和日志路径见 [`scripts/README.md`](scripts/README.md)。
+
+### 4. 启动后端（项目根目录，各开一个终端）
 
 ```bash
 go run ./base-service/cmd
@@ -130,7 +155,7 @@ go run ./social-service/cmd
 go run ./douyin-api/cmd
 ```
 
-### 4. 启动前端
+### 5. 启动前端
 
 ```bash
 cd frontend
@@ -148,7 +173,8 @@ npm run build      # 输出 frontend/dist
 
 - **鉴权**：登录/注册签发 HS256 JWT 并写入 Redis（登录 TTL 24h、注册 30 天）；请求通过 `?token=...` 携带；API 中间件统一校验 JWT 签名/过期时间/`sub` 与 Redis uid 一致；退出登录删除 Redis token 立即失效。
 - **Redis 计数**：点赞数、评论数、获赞数、喜欢数、关注/粉丝数先写 Redis Hash；生产者用 Lua 脚本原子完成“置脏标记 + HIncrBy”；`douyin-api` 每 5 秒抢分布式锁后用 SCAN 扫描脏 key，写 MySQL 成功后按快照条件复位脏标记（Lua），避免新操作被旧回写清标记丢更新；读取支持 Pipeline 批量查询和 MySQL 兜底。
-- **视频上传**：默认 `STORAGE_MODE=local`，视频保存到 `uploads/videos/`，通过 API `/media` 静态访问，无需七牛云；安装 ffmpeg 时自动截取封面，未安装时允许空封面。设置 `STORAGE_MODE=qiniu` 并提供七牛配置可切换对象存储。
+- **MQ 事件驱动计数**：点赞/取消赞、评论新增/删除、关注/取关在同一个 MySQL 事务中写业务关系表和 `local_messages`，提交后直接发布到 RabbitMQ topic 交换机 `douyin.events`（Publisher Confirm + 持久化消息）；发布失败由各业务服务内的轻量重试协程扫描 `local_messages` 补发；`base-service` 常驻消费者从队列 `douyin.count.events` 拉取事件（手动 ACK，失败重试 3 次后进入死信队列 `douyin.dead.queue`），以 MySQL 关系表为事实源重算绝对计数并通过 Lua 写入 Redis（消费幂等：`mq:consumed:<event_id>`）；原有 5 秒 ticker 继续把 Redis 计数回写 MySQL 计数列。
+- **视频上传与异步封面处理**：默认 `STORAGE_MODE=local`，上传请求内同步保存视频文件到 `uploads/videos/` 并写 `videos`（`status=0` 处理中）、更新 `work_count`、初始化 Redis 计数，同事务写 `local_messages(video.process)`，提交后发布到 RabbitMQ；`base-service` 内的固定 `VIDEO_WORKERS` 个 goroutine（worker pool）从 `douyin.video.process` 队列消费任务，调用 ffmpeg 截取封面到 `uploads/covers/`，成功后更新 `cover_url`、`status=1`（失败标记 `status=2`），视频本身在发布返回后即可播放，封面稍后出现；服务启动时还会为历史 `cover_url` 为空的本地视频补发一次处理事件。设置 `STORAGE_MODE=qiniu` 时保留同步上传视频+封面的七牛流程。
 - **时间字段**：业务时间统一为 Unix **毫秒**时间戳 BIGINT（`videos.created_time`、`message.create_time`、`favorites.create_time`、`comments.create_date`）；`comments.deleted_at` 为 GORM 软删除 DATETIME。
 - **错误处理**：API 层 HTTP 状态码区分 400/401/403/404/500，下游业务错误统一 HTTP 200 + body `status_code`；RPC 传输错误统一 HTTP 500 并返回；敏感词在 API 中间件与服务层双重校验。
 - **数据库索引**：`user(name)` 唯一索引；`attention(user_id,to_user_id)` 唯一索引；`videos(created_time,video_id)` 支持视频流游标分页；`favorites(user_id,create_time,video_id)` 支持喜欢列表；`comments(video_id,deleted_at,create_date)` 支持评论列表；`message(user_id,to_user_id,create_time)` 支持聊天查询。
@@ -157,6 +183,6 @@ npm run build      # 输出 frontend/dist
 ## 后续可扩展
 
 - 列表分页上限与评论排序（当前 FavoriteList/VideoList/CommentList/MessageChat 首次全量返回）；
-- Redis Stream / outbox 异步事件替代 5 秒定时回写；
+- 通知中心 / 私信 WebSocket 推送 / 视频异步处理（可复用现有 RabbitMQ）；
 - 单元/集成测试包、Docker Compose 一键部署与 Nginx 托管前端；
-- 私有化部署时使用 Docker Compose（mysql/redis/5 个服务/nginx），通过环境变量注入配置，`uploads/` 挂载 volume。
+- 私有化部署时使用 Docker Compose（mysql/redis/rabbitmq/5 个服务/nginx），通过环境变量注入配置，`uploads/` 挂载 volume。

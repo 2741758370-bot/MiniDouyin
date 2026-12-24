@@ -82,6 +82,9 @@ var (
 	RedisPassword string
 	RedisDB       int
 
+	// RabbitMQ（事件驱动计数更新）
+	RabbitMQURL string
+
 	// 敏感词词库文件（默认相对当前工作目录）
 	WordFilterFilePath string
 
@@ -89,6 +92,8 @@ var (
 	StorageMode    string // local（默认）| qiniu
 	UploadDir      string // 本地存储目录
 	MediaBaseURL   string // 本地存储对外访问前缀
+	VideoWorkers   int    // 视频封面异步处理 worker 数量
+	FFmpegPath     string // ffmpeg 可执行文件路径（默认从 PATH 查找）
 	QiniuAccessKey string
 	QiniuSecretKey string
 	QiniuBucket    string
@@ -118,12 +123,15 @@ func init() {
 	RedisAddr = envOr("REDIS_ADDR", "127.0.0.1:6379")
 	RedisPassword = envOr("REDIS_PASSWORD", "")
 	RedisDB = envOrInt("REDIS_DB", 0)
+	RabbitMQURL = envOr("RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672/")
 
 	WordFilterFilePath = envOr("WORD_FILTER_FILE", "pub_sms_banned_words.txt")
 
 	StorageMode = envOr("STORAGE_MODE", "local")
 	UploadDir = envOr("UPLOAD_DIR", "uploads")
 	MediaBaseURL = envOr("MEDIA_BASE_URL", "http://127.0.0.1:8080/media")
+	VideoWorkers = envOrInt("VIDEO_WORKERS", 4)
+	FFmpegPath = envOr("FFMPEG_PATH", "ffmpeg")
 
 	// 七牛云对象存储配置：默认留空，只有 STORAGE_MODE=qiniu 时才需要配置
 	QiniuAccessKey = envOr("QINIU_ACCESS_KEY", "")

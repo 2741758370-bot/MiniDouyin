@@ -125,6 +125,29 @@ end
 return 0
 `
 
+// setVideoFavoriteScript：绝对赋值视频点赞数并标记 dirty（MQ 消费者基于 MySQL 事实数据重算后调用）。
+const setVideoFavoriteScript = `
+redis.call('HSET', KEYS[1], 'favorite', ARGV[1])
+redis.call('HSET', KEYS[1], 'liked', 'true')
+return 1
+`
+
+// setVideoCommentScript：绝对赋值视频评论数并标记 dirty。
+const setVideoCommentScript = `
+redis.call('HSET', KEYS[1], 'comment', ARGV[1])
+redis.call('HSET', KEYS[1], 'commented', 'true')
+return 1
+`
+
+// setUserCountsScript：按 (field, value) 对绝对赋值用户计数字段并置 statusChanged=true。
+const setUserCountsScript = `
+redis.call('HSET', KEYS[1], 'statusChanged', 'true')
+for i = 1, #ARGV, 2 do
+  redis.call('HSET', KEYS[1], ARGV[i], ARGV[i+1])
+end
+return 1
+`
+
 // ---------- key 与解析工具 ----------
 
 func videoKey(videoID int64) string {
@@ -641,6 +664,38 @@ func changeUserCounter(userID int64, field string, delta int64) error {
 		return err
 	}
 	return client.Eval(incrWithFlagScript, []string{userKey(userID)}, "statusChanged", field, delta).Err()
+}
+
+// SetVideoFavoriteCount 把视频点赞数绝对设置为 count 并标记 liked=true（幂等，供 MQ 消费者使用）。
+func SetVideoFavoriteCount(videoID int64, count int64) error {
+	if err := ensureVideoHash(videoID); err != nil {
+		return err
+	}
+	return client.Eval(setVideoFavoriteScript, []string{videoKey(videoID)}, strconv.FormatInt(count, 10)).Err()
+}
+
+// SetVideoCommentCount 把视频评论数绝对设置为 count 并标记 commented=true（幂等）。
+func SetVideoCommentCount(videoID int64, count int64) error {
+	if err := ensureVideoHash(videoID); err != nil {
+		return err
+	}
+	return client.Eval(setVideoCommentScript, []string{videoKey(videoID)}, strconv.FormatInt(count, 10)).Err()
+}
+
+// SetUserCounts 把用户若干计数字段绝对设置为指定值并置 statusChanged=true（幂等）。
+// counts 的 key 只能是 totalFavorited / favoriteCount / followerCount / followCount。
+func SetUserCounts(userID int64, counts map[string]int64) error {
+	if len(counts) == 0 {
+		return nil
+	}
+	if err := ensureUserHash(userID); err != nil {
+		return err
+	}
+	args := make([]interface{}, 0, len(counts)*2)
+	for field, value := range counts {
+		args = append(args, field, strconv.FormatInt(value, 10))
+	}
+	return client.Eval(setUserCountsScript, []string{userKey(userID)}, args...).Err()
 }
 
 // LikeVideo 点赞：视频 favorite +1、liked=true。

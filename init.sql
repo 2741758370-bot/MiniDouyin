@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS `videos` (
   `comment_count`  BIGINT        NOT NULL DEFAULT 0       COMMENT '评论数',
   `title`          VARCHAR(255)  NOT NULL DEFAULT ''      COMMENT '视频标题',
   `created_time`   BIGINT        NOT NULL DEFAULT 0       COMMENT '发布时间（Unix 毫秒级时间戳）',
+  `status`         TINYINT       NOT NULL DEFAULT 1       COMMENT '视频封面处理状态：0处理中 1就绪 2失败',
   PRIMARY KEY (`video_id`),
   KEY `idx_videos_user` (`user_id`),
   KEY `idx_videos_created_video` (`created_time`, `video_id`)
@@ -87,3 +88,19 @@ CREATE TABLE IF NOT EXISTS `message` (
   PRIMARY KEY (`msg_id`),
   KEY `idx_message_pair` (`user_id`, `to_user_id`, `create_time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='私信表';
+
+-- 7. 本地消息表（业务事务内写入，RabbitMQ 发布失败时作兜底重试）
+CREATE TABLE IF NOT EXISTS `local_messages` (
+  `id`            BIGINT      NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+  `event_id`      CHAR(36)    NOT NULL COMMENT '事件唯一ID（消费幂等）',
+  `event_type`    VARCHAR(64) NOT NULL COMMENT '事件类型 favorite.like / comment.add / follow.add ...',
+  `payload`       JSON        NOT NULL COMMENT '事件内容 JSON',
+  `status`        TINYINT     NOT NULL DEFAULT 0 COMMENT '0待发送 1已发送 2发送失败',
+  `retry_count`   INT         NOT NULL DEFAULT 0 COMMENT '重试次数',
+  `next_retry_at` DATETIME    NULL DEFAULT NULL COMMENT '下次重试时间',
+  `created_at`    DATETIME(3) NOT NULL COMMENT '创建时间',
+  `sent_at`       DATETIME    NULL DEFAULT NULL COMMENT '发送成功时间',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_event_id` (`event_id`),
+  KEY `idx_local_messages_status` (`status`, `next_retry_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='本地消息表（MQ 可靠投递兜底）';

@@ -25,6 +25,7 @@ import (
 	"context"
 	"demotest/common/constant"
 	"demotest/common/errcode"
+	"demotest/common/mq"
 	util "demotest/common/redisutil"
 	vp "demotest/douyin-api/proto/video"
 	"demotest/interaction-service/dao"
@@ -355,7 +356,7 @@ func like(ctx context.Context, uid int64, vid int64) (resp *favorite.FavoriteAct
 		return
 	}
 
-	// 2. 先查视频及作者信息（失败则不写库、不改计数）
+	// 2. 先查视频及作者信息（失败则不写库、不发消息）
 	videoInfo, err := GetVideo(vid)
 	if err != nil {
 		global.InfoLogger.Error(constant.FavoriteServiceName,
@@ -365,61 +366,51 @@ func like(ctx context.Context, uid int64, vid int64) (resp *favorite.FavoriteAct
 		return
 	}
 
-	// 3. 插入 favorites 关系行；并发情况下唯一键冲突（1062）视为重复点赞
-	if createErr := dao.Q.Favorite.Create(&model.Favorite{
-		UserId:     uid,
-		VideoId:    vid,
-		CreateTime: time.Now().UnixMilli(),
-	}); createErr != nil {
-		if isDuplicateKeyErr(createErr) {
+	// 3. 同一 MySQL 事务：写 favorites 关系行 + 写 local_messages 待发送事件
+	event := mq.Event{
+		EventID:   mq.NewEventID(),
+		EventType: mq.EventFavoriteLike,
+		UserID:    uid,
+		VideoID:   vid,
+		AuthorID:  videoInfo.Author.Id,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	var localMsg *mq.LocalMessage
+	txErr := global.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		q := dao.Use(tx)
+		if err := q.Favorite.Create(&model.Favorite{
+			UserId:     uid,
+			VideoId:    vid,
+			CreateTime: time.Now().UnixMilli(),
+		}); err != nil {
+			return err
+		}
+		msg, err := mq.InsertLocalMessage(tx, event)
+		if err != nil {
+			return err
+		}
+		localMsg = msg
+		return nil
+	})
+	if txErr != nil {
+		if isDuplicateKeyErr(txErr) {
 			global.InfoLogger.Error(constant.FavoriteServiceName,
 				zap.Int64("videoId", vid), zap.Int64("UserId", uid), zap.String("msg", "重复点赞（并发）"))
 			fail(errcode.BadRequest, "重复点赞")
 		} else {
 			global.InfoLogger.Error(constant.FavoriteServiceName,
 				zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-				zap.String("msg", "插入点赞记录失败"), zap.Error(createErr))
-			fail(errcode.InternalError, "插入点赞记录失败，请稍后重试")
+				zap.String("msg", "点赞事务失败"), zap.Error(txErr))
+			fail(errcode.InternalError, "点赞失败，请稍后重试")
 		}
 		return
 	}
 
-	// 4. 依次更新 Redis 三个计数，任一步失败都尽力回滚前面已做的修改
-	rollbackFavorite := func() {
-		if _, derr := dao.Q.Favorite.Unscoped().
-			Where(dao.Favorite.UserId.Eq(uid), dao.Favorite.VideoId.Eq(vid)).Delete(); derr != nil {
-			global.InfoLogger.Error(constant.FavoriteServiceName,
-				zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-				zap.String("Msg", "回滚点赞记录失败"), zap.Error(derr))
-		}
-	}
-
-	if e := util.LikeVideo(vid); e != nil {
+	// 4. 事务提交后直接发 MQ；失败由 local_messages + 服务内重试协程兜底
+	if pubErr := mq.PublishLocalMessage(ctx, global.DB, localMsg); pubErr != nil {
 		global.InfoLogger.Error(constant.FavoriteServiceName,
 			zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-			zap.String("Msg", "点赞失败：更新视频点赞数失败"), zap.Error(e))
-		rollbackFavorite()
-		fail(errcode.InternalError, "更新视频点赞数失败")
-		return
-	}
-	if e := util.IncreaseFavoriteCount(uid); e != nil {
-		global.InfoLogger.Error(constant.FavoriteServiceName,
-			zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-			zap.String("Msg", "点赞失败：更新用户喜欢数失败"), zap.Error(e))
-		_ = util.UnlikeVideo(vid)
-		rollbackFavorite()
-		fail(errcode.InternalError, "更新用户喜欢数失败")
-		return
-	}
-	if e := util.IncreaseTotalFavorited(videoInfo.Author.Id); e != nil {
-		global.InfoLogger.Error(constant.FavoriteServiceName,
-			zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-			zap.String("Msg", "点赞失败：更新作者获赞数失败"), zap.Error(e))
-		_ = util.DecreaseFavoriteCount(uid)
-		_ = util.UnlikeVideo(vid)
-		rollbackFavorite()
-		fail(errcode.InternalError, "更新作者获赞数失败")
-		return
+			zap.String("msg", "点赞成功但发送 MQ 失败，稍后由重试协程补发"), zap.Error(pubErr))
 	}
 
 	resp = &favorite.FavoriteActionResponse{
@@ -429,20 +420,8 @@ func like(ctx context.Context, uid int64, vid int64) (resp *favorite.FavoriteAct
 	return
 }
 
-// cancelLike 执行取消点赞的具体逻辑（uid=操作者，vid=视频 id）。
-//
-// 步骤：
-//  1. 查 favorites 表是否已点赞：没有记录 → 返回错误码（“未点赞”）
-//  2. 删除 favorites 记录：dao.Q.Favorite.Unscoped().Where(...).Delete()
-//     （Unscoped 是 GORM 的“跳过软删除过滤”选项；Favorite 表没有 DeletedAt，写不写效果一样）
-//  3. 更新 Redis 计数：
-//     - util.UnlikeVideo(vid)：video:<vid> favorite -1、liked=true（脏标记）
-//     - util.DecreaseTotalFavorited(作者id)：作者获赞总数 -1
-//     - util.DecreaseFavoriteCount(uid)：点赞者的喜欢数 -1
-//  4. 成功返回 StatusCode:0, StatusMsg:"success"
-//
-// 注意：和 like 一样，四步的 err 都被后面覆盖，只有最后一次 DecreaseFavoriteCount 的 err 会被检查；
-// 另外第 1 步用 `if err != nil` 判断“未点赞”，会把任何数据库错误都当成未点赞返回。
+// cancelLike 取消点赞：同一 MySQL 事务删除 favorites 关系行并写 local_messages，
+// 提交后发 favorite.unlike 事件，由 MQ 消费者重算并更新 Redis 计数。
 func cancelLike(ctx context.Context, uid int64, vid int64) (resp *favorite.FavoriteActionResponse, err error) {
 	fail := func(code int32, msg string) {
 		resp = &favorite.FavoriteActionResponse{
@@ -453,8 +432,7 @@ func cancelLike(ctx context.Context, uid int64, vid int64) (resp *favorite.Favor
 	}
 
 	// 1. 查是否已点赞：没记录=未点赞；其他错误单独处理
-	//    保留原记录，供后续回滚时原样恢复（含原 create_time）
-	fav, firstErr := dao.Q.Favorite.
+	_, firstErr := dao.Q.Favorite.
 		Where(dao.Favorite.UserId.Eq(uid), dao.Favorite.VideoId.Eq(vid)).First()
 	if firstErr != nil {
 		if errors.Is(firstErr, gorm.ErrRecordNotFound) {
@@ -480,66 +458,51 @@ func cancelLike(ctx context.Context, uid int64, vid int64) (resp *favorite.Favor
 		return
 	}
 
-	// 3. 删除点赞关系行（无软删除字段，不需要 Unscoped）；检查影响行数
-	rows, delErr := dao.Q.Favorite.
-		Where(dao.Favorite.UserId.Eq(uid), dao.Favorite.VideoId.Eq(vid)).
-		Delete()
-	if delErr != nil {
-		global.InfoLogger.Error(constant.FavoriteServiceName,
-			zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-			zap.String("msg", "删除点赞记录失败"), zap.Error(delErr))
-		fail(errcode.InternalError, "删除点赞记录失败")
-		return
+	// 3. 同一 MySQL 事务：删除 favorites 关系行 + 写 local_messages
+	event := mq.Event{
+		EventID:   mq.NewEventID(),
+		EventType: mq.EventFavoriteUnlike,
+		UserID:    uid,
+		VideoID:   vid,
+		AuthorID:  videoInfo.Author.Id,
+		CreatedAt: time.Now().UnixMilli(),
 	}
-	if rows.RowsAffected == 0 {
-		// 并发情况下已被其他请求取消
-		fail(errcode.BadRequest, "未点赞")
+	var localMsg *mq.LocalMessage
+	txErr := global.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		q := dao.Use(tx)
+		rows, delErr := q.Favorite.
+			Where(dao.Favorite.UserId.Eq(uid), dao.Favorite.VideoId.Eq(vid)).
+			Delete()
+		if delErr != nil {
+			return delErr
+		}
+		if rows.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		msg, err := mq.InsertLocalMessage(tx, event)
+		if err != nil {
+			return err
+		}
+		localMsg = msg
+		return nil
+	})
+	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
+			fail(errcode.BadRequest, "未点赞")
+		} else {
+			global.InfoLogger.Error(constant.FavoriteServiceName,
+				zap.Int64("videoId", vid), zap.Int64("UserId", uid),
+				zap.String("msg", "取消点赞事务失败"), zap.Error(txErr))
+			fail(errcode.InternalError, "取消点赞失败，请稍后重试")
+		}
 		return
 	}
 
-	// 4. 依次更新 Redis 计数，任一步失败都尽力把已做的 Redis 计数和 MySQL 点赞记录回滚
-	restoreFavorite := func() {
-		if rerr := dao.Q.Favorite.Create(fav); rerr != nil {
-			global.InfoLogger.Error(constant.FavoriteServiceName,
-				zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-				zap.String("msg", "取消点赞回滚失败：恢复点赞记录失败"), zap.Error(rerr))
-		}
-	}
-	if e := util.UnlikeVideo(vid); e != nil {
+	// 4. 事务提交后直接发 MQ；失败由 local_messages + 服务内重试协程兜底
+	if pubErr := mq.PublishLocalMessage(ctx, global.DB, localMsg); pubErr != nil {
 		global.InfoLogger.Error(constant.FavoriteServiceName,
 			zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-			zap.String("msg", "取消点赞失败：更新视频点赞数失败"), zap.Error(e))
-		restoreFavorite()
-		fail(errcode.InternalError, "更新视频点赞数失败")
-		return
-	}
-	if e := util.DecreaseTotalFavorited(videoInfo.Author.Id); e != nil {
-		global.InfoLogger.Error(constant.FavoriteServiceName,
-			zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-			zap.String("msg", "取消点赞失败：更新作者获赞数失败"), zap.Error(e))
-		if re := util.IncreaseTotalFavorited(videoInfo.Author.Id); re != nil {
-			global.InfoLogger.Error(constant.FavoriteServiceName,
-				zap.Int64("userId", videoInfo.Author.Id), zap.String("msg", "取消点赞回滚失败：恢复作者获赞数失败"), zap.Error(re))
-		}
-		restoreFavorite()
-		fail(errcode.InternalError, "更新作者获赞数失败")
-		return
-	}
-	if e := util.DecreaseFavoriteCount(uid); e != nil {
-		global.InfoLogger.Error(constant.FavoriteServiceName,
-			zap.Int64("videoId", vid), zap.Int64("UserId", uid),
-			zap.String("msg", "取消点赞失败：更新用户喜欢数失败"), zap.Error(e))
-		if re := util.IncreaseFavoriteCount(uid); re != nil {
-			global.InfoLogger.Error(constant.FavoriteServiceName,
-				zap.Int64("userId", uid), zap.String("msg", "取消点赞回滚失败：恢复用户喜欢数失败"), zap.Error(re))
-		}
-		if re := util.IncreaseTotalFavorited(videoInfo.Author.Id); re != nil {
-			global.InfoLogger.Error(constant.FavoriteServiceName,
-				zap.Int64("userId", videoInfo.Author.Id), zap.String("msg", "取消点赞回滚失败：恢复作者获赞数失败"), zap.Error(re))
-		}
-		restoreFavorite()
-		fail(errcode.InternalError, "更新用户喜欢数失败")
-		return
+			zap.String("msg", "取消点赞成功但发送 MQ 失败，稍后由重试协程补发"), zap.Error(pubErr))
 	}
 
 	resp = &favorite.FavoriteActionResponse{

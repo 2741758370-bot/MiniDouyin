@@ -15,13 +15,16 @@ package handler
 import (
 	"context"
 	"demotest/common/errcode"
+	"demotest/common/mq"
 	util "demotest/common/redisutil"
 	"demotest/social-service/global"
 	"errors"
 	"fmt"
+	"gorm.io/gorm"
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"demotest/social-service/proto/relation"
 	"github.com/go-redis/redis"
@@ -145,71 +148,75 @@ func (s *RelationServer) UserRelationAction(ctx context.Context, req *rpb.UserRe
 	}
 
 	if req.ActionType == 1 {
-		// 4. 关注：直接插入 attention 行，由唯一索引 uk_attention_pair 保证不重复；
-		// 重复关注（含并发）会返回 MySQL 1062，转成"已经关注过了"
-		attention := Attention{UserID: Intuid, ToUserID: req.ToUserId}
-		if err := global.DB.WithContext(ctx).Table("attention").Create(&attention).Error; err != nil {
-			if isDuplicateKeyErr(err) {
+		// 4. 关注：同一 MySQL 事务写 attention 行 + local_messages 事件
+		event := mq.Event{
+			EventID:   mq.NewEventID(),
+			EventType: mq.EventFollowAdd,
+			UserID:    Intuid,
+			ToUserID:  req.ToUserId,
+			CreatedAt: time.Now().UnixMilli(),
+		}
+		var localMsg *mq.LocalMessage
+		txErr := global.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			attention := Attention{UserID: Intuid, ToUserID: req.ToUserId}
+			if err := tx.Table("attention").Create(&attention).Error; err != nil {
+				return err
+			}
+			msg, err := mq.InsertLocalMessage(tx, event)
+			if err != nil {
+				return err
+			}
+			localMsg = msg
+			return nil
+		})
+		if txErr != nil {
+			if isDuplicateKeyErr(txErr) {
 				return fail(errcode.BadRequest, "已经关注过了")
 			}
-			log.Printf("插入关注关系失败: %v", err)
+			log.Printf("插入关注关系失败: %v", txErr)
 			return fail(errcode.InternalError, "关注失败，请稍后重试")
 		}
-		// 更新 Redis 计数：关注者 followCount +1，被关注者 followerCount +1；
-		// 任一步失败都回滚已做的 Redis 计数并删除刚插入的 attention 行，返回失败让用户可重试
-		rollbackAttention := func() {
-			if derr := global.DB.WithContext(ctx).Table("attention").
-				Where("user_id = ? AND to_user_id = ?", Intuid, req.ToUserId).
-				Delete(&Attention{}).Error; derr != nil {
-				log.Printf("关注回滚失败：删除 attention 失败 uid=%d to=%d: %v", Intuid, req.ToUserId, derr)
-			}
-		}
-		if err := util.IncreaseFollowCount(Intuid); err != nil {
-			log.Printf("更新关注数失败，回滚关注 uid=%d: %v", Intuid, err)
-			rollbackAttention()
-			return fail(errcode.InternalError, "关注失败，请稍后重试")
-		}
-		if err := util.IncreaseFollowerCount(req.ToUserId); err != nil {
-			log.Printf("更新粉丝数失败，回滚关注 uid=%d to=%d: %v", Intuid, req.ToUserId, err)
-			if re := util.DecreaseFollowCount(Intuid); re != nil {
-				log.Printf("关注回滚失败：恢复关注数失败 uid=%d: %v", Intuid, re)
-			}
-			rollbackAttention()
-			return fail(errcode.InternalError, "关注失败，请稍后重试")
+		if pubErr := mq.PublishLocalMessage(ctx, global.DB, localMsg); pubErr != nil {
+			log.Printf("关注成功但发送 MQ 失败 uid=%d to=%d: %v", Intuid, req.ToUserId, pubErr)
 		}
 		return fail(errcode.Success, "success")
 	}
 
-	// 5. 取消关注：删除关系行
-	result := global.DB.WithContext(ctx).Table("attention").
-		Where("user_id = ? AND to_user_id = ?", Intuid, req.ToUserId).
-		Delete(&Attention{})
-	if result.Error != nil {
-		log.Printf("删除关注关系失败: %v", result.Error)
-		return fail(errcode.InternalError, "取消关注失败，请稍后重试")
+	// 5. 取消关注：同一 MySQL 事务删除关系行 + local_messages 事件
+	event := mq.Event{
+		EventID:   mq.NewEventID(),
+		EventType: mq.EventFollowRemove,
+		UserID:    Intuid,
+		ToUserID:  req.ToUserId,
+		CreatedAt: time.Now().UnixMilli(),
 	}
-	if result.RowsAffected == 0 {
-		return fail(errcode.BadRequest, "未关注该用户")
-	}
-	// 更新 Redis 计数：任一步失败都恢复 attention 行并回滚已减的计数，返回失败让用户可重试
-	restoreAttention := func() {
-		att := Attention{UserID: Intuid, ToUserID: req.ToUserId}
-		if cerr := global.DB.WithContext(ctx).Table("attention").Create(&att).Error; cerr != nil {
-			log.Printf("取消关注回滚失败：恢复 attention 失败 uid=%d to=%d: %v", Intuid, req.ToUserId, cerr)
+	var localMsg *mq.LocalMessage
+	txErr := global.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Table("attention").
+			Where("user_id = ? AND to_user_id = ?", Intuid, req.ToUserId).
+			Delete(&Attention{})
+		if result.Error != nil {
+			return result.Error
 		}
-	}
-	if err := util.DecreaseFollowCount(Intuid); err != nil {
-		log.Printf("取消关注：更新关注数失败，回滚取消关注 uid=%d: %v", Intuid, err)
-		restoreAttention()
-		return fail(errcode.InternalError, "取消关注失败，请稍后重试")
-	}
-	if err := util.DecreaseFollowerCount(req.ToUserId); err != nil {
-		log.Printf("取消关注：更新粉丝数失败，回滚取消关注 uid=%d to=%d: %v", Intuid, req.ToUserId, err)
-		if re := util.IncreaseFollowCount(Intuid); re != nil {
-			log.Printf("取消关注回滚失败：恢复关注数失败 uid=%d: %v", Intuid, re)
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
 		}
-		restoreAttention()
+		msg, err := mq.InsertLocalMessage(tx, event)
+		if err != nil {
+			return err
+		}
+		localMsg = msg
+		return nil
+	})
+	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
+			return fail(errcode.BadRequest, "未关注该用户")
+		}
+		log.Printf("删除关注关系失败: %v", txErr)
 		return fail(errcode.InternalError, "取消关注失败，请稍后重试")
+	}
+	if pubErr := mq.PublishLocalMessage(ctx, global.DB, localMsg); pubErr != nil {
+		log.Printf("取消关注成功但发送 MQ 失败 uid=%d to=%d: %v", Intuid, req.ToUserId, pubErr)
 	}
 	return fail(errcode.Success, "success")
 }

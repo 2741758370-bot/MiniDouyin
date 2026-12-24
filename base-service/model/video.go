@@ -12,4 +12,5 @@ type Video struct {
 	IsFavorite    bool `gorm:"-"`
 	Title         string
 	CreatedTime   int64 // 毫秒级 Unix 时间戳，对应 BIGINT created_time
+	Status        int8  // 0=封面处理中 1=就绪 2=处理失败
 }

@@ -6,6 +6,8 @@ import (
 	"demotest/base-service/handler"
 	pb "demotest/base-service/proto"
 	vpb "demotest/base-service/videoproto"
+	"demotest/common/config"
+	"demotest/common/mq"
 	"flag"
 	"fmt"
 	"log"
@@ -46,6 +48,33 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 视频封面异步处理 worker pool（固定数量 goroutine，限制并发 ffmpeg）
+	videoPool := handler.StartVideoWorkerPool(ctx, config.VideoWorkers)
+
+	// 本地消息表兜底重试（视频封面任务）
+	mq.StartRetryLoop(ctx, global.DB, []string{mq.EventVideoProcess})
+
+	// 启动 RabbitMQ 消费者：点赞/评论/关注计数事件
+	go func() {
+		if err := mq.RunConsumer(ctx, mq.QueueName, mq.CountConsumerTag, 1, handler.HandleCountEvent); err != nil && ctx.Err() == nil {
+			log.Printf("计数事件 MQ 消费者异常退出: %v", err)
+		}
+	}()
+
+	// 启动 RabbitMQ 消费者：视频封面异步处理事件（prefetch 与 worker 数一致）
+	prefetch := config.VideoWorkers
+	if prefetch <= 0 {
+		prefetch = 1
+	}
+	go func() {
+		if err := mq.RunConsumer(ctx, mq.VideoQueueName, mq.VideoConsumerTag, prefetch, handler.HandleVideoProcessEvent(videoPool)); err != nil && ctx.Err() == nil {
+			log.Printf("视频处理 MQ 消费者异常退出: %v", err)
+		}
+	}()
+
+	// 为历史 cover_url 为空的本地视频补发封面处理任务（每视频只尝试一次）
+	go handler.BackfillMissingCovers(ctx)
+
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- server.Serve(lis)
@@ -75,6 +104,7 @@ func main() {
 			_ = sqlDB.Close()
 		}
 		_ = global.RS.Close()
+		mq.Close()
 		log.Println("base-service 已退出")
 	}
 }

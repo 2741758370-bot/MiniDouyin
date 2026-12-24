@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"demotest/common/mq"
 	apiutil "demotest/douyin-api/util"
 	"demotest/social-service/global"
 	"demotest/social-service/handler"
@@ -52,6 +53,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 本地消息表失败重试兜底（只重发 follow.* 事件）
+	mq.StartRetryLoop(ctx, global.DB, []string{mq.EventFollowAdd, mq.EventFollowRemove})
+
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- server.Serve(lis)
@@ -79,6 +83,7 @@ func main() {
 			_ = sqlDB.Close()
 		}
 		_ = global.RS.Close()
+		mq.Close()
 		log.Println("social-service 已退出")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	vpb "demotest/base-service/videoproto"
 	"demotest/common/config"
 	"demotest/common/errcode"
+	"demotest/common/mq"
 	util "demotest/common/redisutil"
 	"errors"
 	"fmt"
@@ -173,7 +174,11 @@ func detectVideoExt(data []byte) string {
 }
 
 func extractVideoFrame(videoPath, imagePath string) error {
-	cmd := exec.Command("ffmpeg", "-y", "-i", videoPath, "-ss", "00:00:00.001", "-vframes", "1", imagePath)
+	ffmpegBin := strings.TrimSpace(config.FFmpegPath)
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	cmd := exec.Command(ffmpegBin, "-y", "-i", videoPath, "-ss", "00:00:00.001", "-vframes", "1", imagePath)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("ffmpeg 截帧失败: %w: %s", err, string(output))
 	}
@@ -262,6 +267,7 @@ func (s *VideoServe) VideoPublish(ctx context.Context, req *vpb.PublishReq) (*vp
 
 	// 3. 保存/上传视频
 	if mode == "qiniu" {
+		// 七牛模式保持同步上传视频 + 封面的原有流程
 		tmpFile, err := os.CreateTemp("", "douyin-upload-*"+ext)
 		if err != nil {
 			zap.S().Errorw("创建视频临时文件失败", "err", err)
@@ -281,7 +287,19 @@ func (s *VideoServe) VideoPublish(ctx context.Context, req *vpb.PublishReq) (*vp
 			zap.S().Errorw("上传视频到七牛失败", "err", err)
 			return fail("500", "视频上传失败")
 		}
+		coverLocal := filepath.Join(os.TempDir(), coverKey)
+		cleanupTemp = append(cleanupTemp, coverLocal)
+		if err := extractVideoFrame(localVideoPath, coverLocal); err != nil {
+			zap.S().Errorw("截取视频封面失败", "err", err)
+			return fail("500", "视频封面截取失败")
+		}
+		coverURL, err = qiniuUploadFile(ctx, coverLocal, coverKey)
+		if err != nil {
+			zap.S().Errorw("上传封面到七牛失败", "err", err)
+			return fail("500", "封面上传失败")
+		}
 	} else {
+		// 本地模式：同步保存视频文件，封面截取交给 MQ + worker pool 异步处理
 		videoDir := filepath.Join(uploadDir, "videos")
 		if err := os.MkdirAll(videoDir, 0o755); err != nil {
 			zap.S().Errorw("创建上传目录失败", "err", err)
@@ -296,58 +314,64 @@ func (s *VideoServe) VideoPublish(ctx context.Context, req *vpb.PublishReq) (*vp
 		playURL = mediaBase + "/videos/" + videoKey
 	}
 
-	// 4. ffmpeg 截取第一帧作为封面
-	if mode == "qiniu" {
-		coverLocal := filepath.Join(os.TempDir(), coverKey)
-		cleanupTemp = append(cleanupTemp, coverLocal)
-		if err := extractVideoFrame(localVideoPath, coverLocal); err != nil {
-			zap.S().Errorw("截取视频封面失败", "err", err)
-			return fail("500", "视频封面截取失败")
-		}
-		coverURL, err = qiniuUploadFile(ctx, coverLocal, coverKey)
-		if err != nil {
-			zap.S().Errorw("上传封面到七牛失败", "err", err)
-			return fail("500", "封面上传失败")
-		}
-	} else {
-		coverDir := filepath.Join(uploadDir, "covers")
-		if err := os.MkdirAll(coverDir, 0o755); err != nil {
-			zap.S().Errorw("创建封面目录失败", "err", err)
-			return fail("500", "保存封面失败")
-		}
-		coverPath := filepath.Join(coverDir, coverKey)
-		if err := extractVideoFrame(localVideoPath, coverPath); err != nil {
-			// 本地开发环境可能没装 ffmpeg：截帧失败时允许以空封面继续
-			zap.S().Warnw("ffmpeg 截帧失败，使用空封面继续", "err", err)
-			_ = os.Remove(coverPath)
-			coverURL = ""
-		} else {
-			coverURL = mediaBase + "/covers/" + coverKey
-		}
+	// 4. 写 MySQL：videos + user.work_count；本地模式同事务写 video.process 本地消息
+	status := int8(1)
+	if mode != "qiniu" {
+		status = 0 // 0=封面处理中
 	}
-
-	// 5. 写 MySQL：videos 表 + user.work_count
 	row := model.Video{
 		UserID:      uid,
 		PlayURL:     playURL,
 		CoverURL:    coverURL,
 		Title:       title,
 		CreatedTime: time.Now().UnixMilli(),
+		Status:      status,
 	}
-	if err := global.DB.Table("videos").Create(&row).Error; err != nil {
-		zap.S().Errorw("保存视频记录失败", "err", err)
+	var localMsg *mq.LocalMessage
+	txErr := global.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Table("videos").Create(&row).Error; err != nil {
+			return err
+		}
+		r := tx.Table("user").Model(&model.User{}).Where("id = ?", uid).
+			UpdateColumn("work_count", gorm.Expr("work_count + ?", 1))
+		if r.Error != nil {
+			return r.Error
+		}
+		if r.RowsAffected == 0 {
+			zap.S().Errorw("更新用户作品数影响行数为 0", "uid", uid)
+		}
+		if mode != "qiniu" {
+			ev := mq.Event{
+				EventID:     mq.NewEventID(),
+				EventType:   mq.EventVideoProcess,
+				VideoID:     row.VideoID,
+				VideoKey:    videoKey,
+				CoverKey:    coverKey,
+				StorageMode: "local",
+				CreatedAt:   time.Now().UnixMilli(),
+			}
+			msg, err := mq.InsertLocalMessage(tx, ev)
+			if err != nil {
+				return err
+			}
+			localMsg = msg
+		}
+		return nil
+	})
+	if txErr != nil {
+		zap.S().Errorw("保存视频记录失败", "err", txErr)
 		if savedLocalVideo != "" {
 			_ = os.Remove(savedLocalVideo)
 		}
 		return fail("500", "保存视频记录失败")
 	}
 
-	r := global.DB.Table("user").Model(&model.User{}).Where("id = ?", uid).
-		UpdateColumn("work_count", gorm.Expr("work_count + ?", 1))
-	if r.Error != nil {
-		zap.S().Errorw("更新用户作品数失败", "uid", uid, "err", r.Error)
-	} else if r.RowsAffected == 0 {
-		zap.S().Errorw("更新用户作品数影响行数为 0", "uid", uid)
+	// 5. 本地模式：事务提交后直接发 MQ 触发异步封面处理；失败由 local_messages + 重试协程兜底
+	if localMsg != nil {
+		if pubErr := mq.PublishLocalMessage(ctx, global.DB, localMsg); pubErr != nil {
+			zap.S().Errorw("视频封面处理任务发送 MQ 失败，稍后由重试协程补发",
+				"videoID", row.VideoID, "err", pubErr)
+		}
 	}
 
 	// 6. 初始化该视频的 Redis 计数缓存

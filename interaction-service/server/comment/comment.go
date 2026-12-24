@@ -6,6 +6,7 @@ import (
 	"context"
 	"demotest/common/config"
 	"demotest/common/constant"
+	"demotest/common/mq"
 	apiutil "demotest/douyin-api/util"
 	"demotest/interaction-service/dao"
 	"demotest/interaction-service/global"
@@ -51,6 +52,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 本地消息表失败重试兜底（只重发 comment.* 事件）
+	mq.StartRetryLoop(ctx, global.DB, []string{mq.EventCommentAdd, mq.EventCommentDelete})
+
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- server.Serve(listen)
@@ -78,6 +82,7 @@ func main() {
 			_ = sqlDB.Close()
 		}
 		_ = global.RS.Close()
+		mq.Close()
 		global.SyncLoggers()
 		log.Println("comment 服务已退出")
 	}

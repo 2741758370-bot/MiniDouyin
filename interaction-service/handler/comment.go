@@ -17,6 +17,7 @@ import (
 	"context"
 	"demotest/common/constant"
 	"demotest/common/errcode"
+	"demotest/common/mq"
 	redisutil "demotest/common/redisutil"
 	pb "demotest/douyin-api/proto/user"
 	"demotest/douyin-api/util"
@@ -365,10 +366,7 @@ func (c *CommentService) CommentAction(ctx context.Context, request *comment.Com
 //   - 软删除后 CommentList 的查询会自动过滤 deleted_at IS NOT NULL 的评论；
 //   - 第 3 步 Delete 返回的 error 没有检查，直接被第 4 步赋值覆盖了；redisutil.DelComment 的 error 也只检查到最后一次赋值（err = ...）。
 func deleteComment(ctx context.Context, videoId int64, commentId int64, userId int64) (resp *comment.CommentActionResponse, err error) {
-
-	cmt := &model.Comment{}
-	// dao 查询该评论（WithContext + Where + First 取一条）
-	cmt, err = dao.Q.WithContext(ctx).Comment.
+	cmt, err := dao.Q.WithContext(ctx).Comment.
 		Where(dao.Comment.VideoId.Eq(videoId), dao.Comment.CommentId.Eq(commentId)).
 		First()
 	if err != nil {
@@ -377,7 +375,6 @@ func deleteComment(ctx context.Context, videoId int64, commentId int64, userId i
 			zap.Int64("commentId", commentId),
 			zap.Error(err),
 		)
-
 		code := int32(errcode.InternalError)
 		msg := "查询评论失败，请稍后重试"
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -391,7 +388,6 @@ func deleteComment(ctx context.Context, videoId int64, commentId int64, userId i
 		err = nil
 		return
 	}
-	// 权限判断：只有评论的作者本人可以删除自己的评论
 	if cmt.UserId != userId {
 		global.InfoLogger.Error(constant.CommentServiceName,
 			zap.Int64("comment.UserId", cmt.UserId),
@@ -408,45 +404,53 @@ func deleteComment(ctx context.Context, videoId int64, commentId int64, userId i
 		return
 	}
 
-	// 软删除：GORM 的 Delete 对含 gorm.DeletedAt 的模型只会 UPDATE deleted_at，不会真的删行
-	result, delErr := dao.Q.WithContext(ctx).Comment.
-		Where(dao.Comment.CommentId.Eq(commentId), dao.Comment.VideoId.Eq(videoId)).
-		Delete()
-	if delErr != nil {
+	// 同一 MySQL 事务：软删除评论 + 写 local_messages
+	event := mq.Event{
+		EventID:   mq.NewEventID(),
+		EventType: mq.EventCommentDelete,
+		UserID:    userId,
+		VideoID:   videoId,
+		CreatedAt: time.Now().UnixMilli(),
+	}
+	var localMsg *mq.LocalMessage
+	txErr := global.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result, delErr := dao.Use(tx).Comment.
+			Where(dao.Comment.CommentId.Eq(commentId), dao.Comment.VideoId.Eq(videoId)).
+			Delete()
+		if delErr != nil {
+			return delErr
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		msg, err := mq.InsertLocalMessage(tx, event)
+		if err != nil {
+			return err
+		}
+		localMsg = msg
+		return nil
+	})
+	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
+			return &comment.CommentActionResponse{
+				StatusCode: errcode.NotFound,
+				StatusMsg:  proto.String("评论不存在或已被删除"),
+			}, nil
+		}
 		global.InfoLogger.Error(constant.CommentServiceName,
 			zap.Int64("videoId", videoId), zap.Int64("commentId", commentId),
-			zap.Error(delErr), zap.String("msg", "删除评论失败"))
+			zap.String("msg", "删除评论事务失败"), zap.Error(txErr))
 		return &comment.CommentActionResponse{
 			StatusCode: errcode.InternalError,
 			StatusMsg:  proto.String("删除评论失败，请稍后重试"),
-		}, nil
-	}
-	if result.RowsAffected == 0 {
-		global.InfoLogger.Error(constant.CommentServiceName,
-			zap.Int64("videoId", videoId), zap.Int64("commentId", commentId),
-			zap.String("msg", "评论不存在或已被删除"))
-		return &comment.CommentActionResponse{
-			StatusCode: errcode.NotFound,
-			StatusMsg:  proto.String("评论不存在或已被删除"),
 		}, nil
 	}
 
-	// MySQL 删除成功后再扣 Redis 评论数；失败则恢复软删除并返回错误，让用户可重试
-	if err := redisutil.DelComment(videoId); err != nil {
+	// 事务提交后直接发 MQ，失败由 local_messages 兜底
+	if pubErr := mq.PublishLocalMessage(ctx, global.DB, localMsg); pubErr != nil {
 		global.InfoLogger.Error(constant.CommentServiceName,
 			zap.Int64("videoId", videoId), zap.Int64("commentId", commentId),
-			zap.String("msg", "评论已删除但更新 Redis 评论数失败，回滚软删除"), zap.Error(err))
-		if re := global.DB.WithContext(ctx).Table("comments").
-			Where("comment_id = ?", commentId).
-			Update("deleted_at", nil).Error; re != nil {
-			global.InfoLogger.Error(constant.CommentServiceName,
-				zap.Int64("videoId", videoId), zap.Int64("commentId", commentId),
-				zap.String("msg", "删除评论回滚失败：恢复 deleted_at 失败"), zap.Error(re))
-		}
-		return &comment.CommentActionResponse{
-			StatusCode: errcode.InternalError,
-			StatusMsg:  proto.String("删除评论失败，请稍后重试"),
-		}, nil
+			zap.String("msg", "评论已删除但发送 MQ 失败，稍后由重试协程补发"), zap.Error(pubErr))
 	}
 
 	resp = &comment.CommentActionResponse{
@@ -478,13 +482,33 @@ func addComment(ctx context.Context, videoId int64, user *pb.User, commentText s
 		Content:    commentText,
 		CreateDate: time.Now().UnixMilli(),
 	}
+	event := mq.Event{
+		EventID:   mq.NewEventID(),
+		EventType: mq.EventCommentAdd,
+		UserID:    user.Id,
+		VideoID:   videoId,
+		CreatedAt: time.Now().UnixMilli(),
+	}
 
-	if err := dao.Q.WithContext(ctx).Comment.Create(cmt); err != nil {
+	// 同一 MySQL 事务：插入评论 + 写 local_messages
+	var localMsg *mq.LocalMessage
+	txErr := global.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := dao.Use(tx).Comment.Create(cmt); err != nil {
+			return err
+		}
+		msg, err := mq.InsertLocalMessage(tx, event)
+		if err != nil {
+			return err
+		}
+		localMsg = msg
+		return nil
+	})
+	if txErr != nil {
 		global.InfoLogger.Error(constant.CommentServiceName,
 			zap.Int64("videoId", videoId),
 			zap.Int64("userId", user.Id),
 			zap.String("content", commentText),
-			zap.Error(err),
+			zap.Error(txErr),
 		)
 		return &comment.CommentActionResponse{
 			StatusCode: errcode.InternalError,
@@ -492,25 +516,12 @@ func addComment(ctx context.Context, videoId int64, user *pb.User, commentText s
 		}, nil
 	}
 
-	// Redis 评论数 +1；失败则硬删除刚插入的评论并返回错误，避免"评论存在但计数永久少 1"
-	if err := redisutil.AddComment(videoId); err != nil {
+	// 事务提交后直接发 MQ，失败由 local_messages 兜底
+	if pubErr := mq.PublishLocalMessage(ctx, global.DB, localMsg); pubErr != nil {
 		global.InfoLogger.Error(constant.CommentServiceName,
 			zap.Int64("videoId", videoId),
 			zap.Int64("commentId", cmt.CommentId),
-			zap.Error(err),
-			zap.String("msg", "评论已落库但更新 Redis 评论数失败，回滚删除评论"),
-		)
-		if re := global.DB.WithContext(ctx).Unscoped().
-			Where("comment_id = ?", cmt.CommentId).
-			Delete(&model.Comment{}).Error; re != nil {
-			global.InfoLogger.Error(constant.CommentServiceName,
-				zap.Int64("videoId", videoId), zap.Int64("commentId", cmt.CommentId),
-				zap.String("msg", "新增评论回滚失败：硬删除评论失败"), zap.Error(re))
-		}
-		return &comment.CommentActionResponse{
-			StatusCode: errcode.InternalError,
-			StatusMsg:  proto.String("发布评论失败，请稍后重试"),
-		}, nil
+			zap.String("msg", "评论已发布但发送 MQ 失败，稍后由重试协程补发"), zap.Error(pubErr))
 	}
 
 	resp = &comment.CommentActionResponse{
