@@ -1,6 +1,7 @@
 <script setup>
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api'
+import { isWSConnected, onWSMessage } from '../ws'
 import { displayName, formatDateTime, normalizeUser, toast } from '../utils'
 import Avatar from './Avatar.vue'
 
@@ -23,6 +24,8 @@ const sending = ref(false)
 const chatListRef = ref(null)
 let pollTimer = null
 let polling = false
+let offWs = null
+const wsConnected = ref(isWSConnected())
 
 function normalizeMessage(m) {
   return {
@@ -111,7 +114,13 @@ async function selectPeer(item) {
   chatError.value = ''
   text.value = ''
   await loadFullChat()
-  startPolling()
+  if (isWSConnected()) {
+    wsConnected.value = true
+    stopPolling()
+  } else {
+    wsConnected.value = false
+    startPolling()
+  }
 }
 
 async function loadFriends() {
@@ -180,6 +189,21 @@ onMounted(() => {
     emit('requireLogin')
     return
   }
+  offWs = onWSMessage((evt) => {
+    if (evt.type === 'ws_connected') {
+      wsConnected.value = true
+      stopPolling()
+    } else if (evt.type === 'ws_disconnected') {
+      wsConnected.value = false
+      if (selectedId.value) startPolling()
+    } else if (evt.type === 'new_message') {
+      if (evt.from_user_id === selectedId.value) {
+        pollOnce()
+      } else {
+        toast('收到一条新私信', 'info')
+      }
+    }
+  })
   loadFriends()
 })
 
@@ -187,7 +211,10 @@ watch(() => props.initialUserId, (val) => {
   if (val && val !== selectedId.value && props.sessionUserId) loadFriends()
 })
 
-onUnmounted(stopPolling)
+onUnmounted(() => {
+  stopPolling()
+  if (offWs) offWs()
+})
 </script>
 
 <template>

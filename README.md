@@ -4,7 +4,7 @@
 
 ## 技术栈
 
-- **后端**：Go 1.26、Gin（HTTP 网关）、gRPC + Protobuf（服务间通信）、GORM（MySQL）、go-redis、RabbitMQ（事件驱动计数）、JWT（HS256）、zap、PBKDF2 密码哈希、字典树敏感词过滤
+- **后端**：Go 1.26、Gin（HTTP 网关）、gRPC + Protobuf（服务间通信）、GORM（MySQL）、go-redis、RabbitMQ（事件驱动计数）、gorilla/websocket（私信实时推送）、JWT（HS256）、zap、PBKDF2 密码哈希、字典树敏感词过滤
 - **数据库/缓存/消息**：MySQL 8、Redis 6+（计数 Hash + Lua 原子脚本 + Pipeline 批量读取 + 分布式锁定时回写）、RabbitMQ 3.13+/4.x（持久化队列 + Publisher Confirm + 手动 ACK + 死信队列 + 本地消息表兜底）
 - **前端**：Vue 3（`<script setup>`）+ Vite，原生 CSS 深色短视频风格，无 UI 组件库依赖
 
@@ -50,6 +50,7 @@
 | GET | `/relation/friend/list/?user_id=...` | 是 | 好友列表（互关，含最新消息与方向 msgType） |
 | POST | `/message/action/` | 是 | 发送私信（to_user_id、action_type=1、content） |
 | GET | `/message/chat/` | 是 | 聊天记录（to_user_id、pre_msg_time 毫秒增量） |
+| GET | `/ws/?token=...` | 是 | WebSocket 长连接（私信实时推送，握手时校验 JWT + Redis） |
 
 统一响应格式：
 
@@ -66,7 +67,7 @@
 - 推荐 Feed：视频播放、加载更多、点赞/取消赞、评论列表/发评论/删自己的评论、关注/取关作者、进入作者主页；
 - 发布视频：选择本地视频 + 标题上传；
 - 个人主页：资料、作品、喜欢、关注、粉丝、好友；
-- 私信：好友列表、聊天记录、发送消息、3 秒轮询增量消息（`pre_msg_time`）。
+- 私信：好友列表、聊天记录、发送消息；登录后建立 WebSocket 长连接，收到 `new_message` 事件立即增量拉取新消息，WebSocket 断开时自动回退到 3 秒轮询并自动重连。
 
 ## 目录结构
 
@@ -125,6 +126,7 @@ JWT_SECRET=换成一个随机长密钥
 | `API_PORT` / `PPROF_ADDR` | `8080` / `127.0.0.1:6060` | API 端口 / pprof（设为 `off` 关闭） |
 | `BASE_SERVICE_ADDR` / `SOCIAL_SERVICE_ADDR` / `FAVORITE_SERVICE_ADDR` / `COMMENT_SERVICE_ADDR` | `127.0.0.1:8887` 等 | 下游 gRPC 地址（同时作为服务监听地址） |
 | `LOG_DIR` | `./log` | interaction-service 日志目录 |
+| `WS_ALLOWED_ORIGINS` | 空 | WebSocket 额外允许的跨域 Origin（逗号分隔；同源和 localhost 默认允许） |
 
 ### 3. 启动 RabbitMQ
 
@@ -178,7 +180,7 @@ npm run build      # 输出 frontend/dist
 - **时间字段**：业务时间统一为 Unix **毫秒**时间戳 BIGINT（`videos.created_time`、`message.create_time`、`favorites.create_time`、`comments.create_date`）；`comments.deleted_at` 为 GORM 软删除 DATETIME。
 - **错误处理**：API 层 HTTP 状态码区分 400/401/403/404/500，下游业务错误统一 HTTP 200 + body `status_code`；RPC 传输错误统一 HTTP 500 并返回；敏感词在 API 中间件与服务层双重校验。
 - **数据库索引**：`user(name)` 唯一索引；`attention(user_id,to_user_id)` 唯一索引；`videos(created_time,video_id)` 支持视频流游标分页；`favorites(user_id,create_time,video_id)` 支持喜欢列表；`comments(video_id,deleted_at,create_date)` 支持评论列表；`message(user_id,to_user_id,create_time)` 支持聊天查询。
-- **日志脱敏**：API 访问日志中 `token`、`password`、`comment_text`、`content` 查询参数统一替换为 `REDACTED`，避免 JWT 泄漏到日志。
+- **WebSocket 私信推送**：登录后前端连接 `ws://host/douyin/ws/?token=...`，`douyin-api/ws` 的 Hub 按 `uid -> 多条连接` 管理在线连接（支持多标签页/多设备）；握手调用 `util.VerifyToken` 校验 token，`CheckOrigin` 限制跨域来源；发私信成功后 API 给在线接收方推送 `new_message` 轻量通知，前端收到后立即调用增量聊天接口拉取 MySQL 中的真实消息；退出登录会关闭该用户所有连接；队列/连接读写各有独立 goroutine，服务端定时 Ping、客户端超时断开，断线前端指数退避重连并回退轮询。
 
 ## 后续可扩展
 

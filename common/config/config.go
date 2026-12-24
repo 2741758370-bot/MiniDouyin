@@ -108,9 +108,10 @@ var (
 	CommentServiceAddr  string
 
 	// HTTP / 调试 / 日志
-	APIPort   int
-	PprofAddr string
-	LogDir    string
+	APIPort          int
+	PprofAddr        string
+	LogDir           string
+	WSAllowedOrigins string // 允许的 WebSocket Origin，逗号分隔；同源和 localhost 始终允许
 )
 
 // init 加载 .env 并读取全部配置，然后校验必填项。
@@ -149,6 +150,7 @@ func init() {
 	APIPort = envOrInt("API_PORT", 8080)
 	PprofAddr = envOr("PPROF_ADDR", "127.0.0.1:6060") // 设为 "off" 可关闭 pprof 服务
 	LogDir = envOr("LOG_DIR", "./log")
+	WSAllowedOrigins = envOr("WS_ALLOWED_ORIGINS", "")
 
 	if MySQLDSN == "" {
 		log.Fatal("缺少必需配置 MYSQL_DSN：请在项目根目录 .env 或环境变量中设置（参考 .env.example）")

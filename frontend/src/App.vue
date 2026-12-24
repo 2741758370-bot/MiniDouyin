@@ -9,6 +9,7 @@ import {
   saveAuth,
 } from './api'
 import { normalizeUser } from './utils'
+import { connectWS, disconnectWS } from './ws'
 import Avatar from './components/Avatar.vue'
 import AuthModal from './components/AuthModal.vue'
 import FeedView from './components/FeedView.vue'
@@ -49,6 +50,8 @@ function onToastEvent(e) {
 
 function onUnauthorized() {
   if (!isLoggedIn.value) return
+  disconnectWS()
+  disconnectWS()
   clearAuth()
   authToken.value = ''
   currentUserId.value = 0
@@ -127,6 +130,7 @@ async function onAuthSuccess(payload) {
   authToken.value = getToken()
   currentUserId.value = Number(payload.userId || 0)
   currentUsername.value = payload.username || ''
+  connectWS()
   await loadCurrentUser()
   if (feedRef.value) feedRef.value.refresh()
   const pending = pendingAfterLogin.value
@@ -164,6 +168,7 @@ onMounted(async () => {
   window.addEventListener('md-unauthorized', onUnauthorized)
   if (getToken() && currentUserId.value > 0) {
     await loadCurrentUser()
+    connectWS()
   } else if (getToken()) {
     clearAuth()
     authToken.value = ''
@@ -175,6 +180,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('md-toast', onToastEvent)
   window.removeEventListener('md-unauthorized', onUnauthorized)
   if (toastTimer) clearTimeout(toastTimer)
+  disconnectWS()
 })
 </script>
 

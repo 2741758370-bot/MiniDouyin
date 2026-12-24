@@ -3,6 +3,8 @@ package api
 import (
 	"demotest/douyin-api/global"
 	"demotest/douyin-api/proto/user"
+	"demotest/douyin-api/util"
+	"demotest/douyin-api/ws"
 	"net/http"
 	"strconv"
 	"strings"
@@ -177,6 +179,10 @@ func UserLogout(ctx *gin.Context) {
 			"status_msg":  "退出登录失败，请稍后重试",
 		})
 		return
+	}
+	// 退出登录后断开该用户所有已建立的 WebSocket 连接
+	if uid, ok := util.CurrentUID(ctx); ok {
+		ws.DefaultHub.CloseUser(uid)
 	}
 	ctx.JSON(http.StatusOK, gin.H{
 		"status_code": 0,

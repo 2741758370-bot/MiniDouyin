@@ -3,6 +3,7 @@ package router
 import (
 	"demotest/douyin-api/api"
 	"demotest/douyin-api/util"
+	"demotest/douyin-api/ws"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -59,5 +60,7 @@ func InitUserRouter(Router *gin.RouterGroup) {
 		// 聊天记录：GET /douyin/message/chat/，需要登录
 		UserRouter.GET("/message/chat/", util.AuthMiddleware(), api.UserMessageChat) //获取用户的聊天记录
 
+		// WebSocket 私信实时推送：GET /douyin/ws/?token=...（握手时自行校验 token）
+		UserRouter.GET("/ws/", ws.ServeWS)
 	}
 }

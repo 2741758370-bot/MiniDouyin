@@ -2,9 +2,12 @@ package api
 
 import (
 	mpb "demotest/douyin-api/proto/message"
+	"demotest/douyin-api/util"
+	"demotest/douyin-api/ws"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -56,6 +59,17 @@ func UserMessageAction(ctx *gin.Context) {
 			"status_msg":  "Internal Server Error",
 		})
 		return
+	}
+	// 发送成功后通过 WebSocket 通知在线的接收方立即拉取新消息
+	if resp.StatusCode == 0 {
+		if uid, ok := util.CurrentUID(ctx); ok {
+			ws.DefaultHub.PushToUser(toUserID, ws.Event{
+				Type:       "new_message",
+				FromUserID: uid,
+				ToUserID:   toUserID,
+				CreatedAt:  time.Now().UnixMilli(),
+			})
+		}
 	}
 	ctx.JSON(http.StatusOK, gin.H{
 		"status_code": resp.StatusCode,
