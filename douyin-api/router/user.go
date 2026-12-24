@@ -4,6 +4,7 @@ import (
 	"demotest/douyin-api/api"
 	"demotest/douyin-api/util"
 	"demotest/douyin-api/ws"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -34,7 +35,7 @@ func InitUserRouter(Router *gin.RouterGroup) {
 		// 处理函数 api.UserRegister 是函数本身（不带括号），作为值传给 gin 保存，等请求到来时再执行。
 		UserRouter.POST("/user/register/", util.UserRegisterMiddleware(), api.UserRegister) //注册
 		// 用户登录：POST /douyin/user/login/，没有挂中间件，直接进 api.UserLogin
-		UserRouter.POST("/user/login/", api.UserLogin) //登录
+		UserRouter.POST("/user/login/", util.RateLimitIP("login", 10, time.Minute), api.UserLogin) //登录（IP 限流：10次/分钟）
 		// 退出登录：POST /douyin/user/logout/，先经过 AuthMiddleware 校验登录，再删除 Redis 中 token
 		UserRouter.POST("/user/logout/", util.AuthMiddleware(), api.UserLogout) //退出登录
 		//util.AuthMiddleware(),  // 原作者注释掉了鉴权中间件（说明登录/注册等接口目前不做统一 token 校验）

@@ -181,6 +181,8 @@ npm run build      # 输出 frontend/dist
 - **错误处理**：API 层 HTTP 状态码区分 400/401/403/404/500，下游业务错误统一 HTTP 200 + body `status_code`；RPC 传输错误统一 HTTP 500 并返回；敏感词在 API 中间件与服务层双重校验。
 - **数据库索引**：`user(name)` 唯一索引；`attention(user_id,to_user_id)` 唯一索引；`videos(created_time,video_id)` 支持视频流游标分页；`favorites(user_id,create_time,video_id)` 支持喜欢列表；`comments(video_id,deleted_at,create_date)` 支持评论列表；`message(user_id,to_user_id,create_time)` 支持聊天查询。
 - **WebSocket 私信推送**：登录后前端连接 `ws://host/douyin/ws/?token=...`，`douyin-api/ws` 的 Hub 按 `uid -> 多条连接` 管理在线连接（支持多标签页/多设备）；握手调用 `util.VerifyToken` 校验 token，`CheckOrigin` 限制跨域来源；发私信成功后 API 给在线接收方推送 `new_message` 轻量通知，前端收到后立即调用增量聊天接口拉取 MySQL 中的真实消息；退出登录会关闭该用户所有连接；队列/连接读写各有独立 goroutine，服务端定时 Ping、客户端超时断开，断线前端指数退避重连并回退轮询。
+- **登录重试限流**：`douyin-api/util/ratelimit.go` 基于 Redis ZSet 滑动窗口 + Lua 原子脚本（使用 Redis 服务端 TIME）；登录接口 `POST /douyin/user/login/` 按 IP 限制 10 次/分钟，防止暴力重试/撞密码；超限返回 HTTP 429 + `{"status_code":429,"status_msg":"请求过于频繁，请稍后再试"}` 和 `Retry-After` 响应头；Redis 异常时 fail-open 放行并记录 warn 日志；key 形如 `ratelimit:login:<ip>`。
+- **日志脱敏**：API 访问日志中 `token`、`password`、`comment_text`、`content` 查询参数统一替换为 `REDACTED`，避免 JWT 等敏感信息泄漏到日志。
 
 ## 后续可扩展
 

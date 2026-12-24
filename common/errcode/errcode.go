@@ -16,5 +16,7 @@ const (
 	Forbidden    = 403 // 无权限执行该操作
 	NotFound     = 404 // 用户/视频/评论等资源不存在
 
+	TooManyRequests = 429 // 请求过于频繁，触发限流
+
 	InternalError = 500 // 数据库/Redis/服务内部错误
 )

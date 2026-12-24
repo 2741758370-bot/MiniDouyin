@@ -56,6 +56,14 @@ FROM douyin.local_messages ORDER BY id DESC LIMIT 20;
 | frontend（Vite 开发服务器） | 5173 | `cd frontend && npm run dev` |
 | RabbitMQ AMQP | 5672 | 账号 `guest / guest` |
 
+## 限流规则
+
+登录重试限流（Redis 滑动窗口 + Lua，超限返回 HTTP 429 和 `Retry-After`）：
+
+| 接口 | 维度 | 限制 | Redis key |
+|---|---|---|---|
+| `POST /douyin/user/login/` | IP | 10 次/分钟 | `ratelimit:login:<ip>` |
+
 ## RabbitMQ 安装与日志
 
 - Erlang：`F:\tools\erlang`
